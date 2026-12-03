@@ -11,7 +11,9 @@ from .mcp_fhir_pipeline import (
     run_mcp_tool_test
 )
 from .agent_state_pipeline import (
+    AgentShiftState,
     NurseAgentState,
+    NursingShiftAgent,
     build_agent_graph,
     run_stateful_test
 )
@@ -22,6 +24,8 @@ __all__ = [
     "MOCK_FHIR_DB",
     "run_mcp_tool_test",
     "NurseAgentState",
+    "AgentShiftState",
+    "NursingShiftAgent",
     "build_agent_graph",
     "run_stateful_test",
 ]

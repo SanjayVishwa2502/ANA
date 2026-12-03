@@ -1,76 +1,92 @@
-"""
-Tier 3: FAISS Dense Vector Store Pipeline
-Ambient Nursing Ally (ANA) Project
-"""
+"""Compatibility APIs backed by the persistent Tier 3 dense branch."""
 
-import numpy as np
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, List, Optional, Tuple
+
 import faiss
-from sentence_transformers import SentenceTransformer
-import warnings
-from typing import List, Dict, Tuple, Any
+import numpy as np
 
-warnings.filterwarnings("ignore")
+from .dual_branch_index import ParallelDualBranchIndex
 
-SEMANTIC_CHUNKS_DEFAULT = [
-    {"section": "CHIEF COMPLAINT", "content": "Retro-sternal chest pain and shortness of breath.", "hours_ago": 2.0},
-    {"section": "HISTORY OF PRESENT ILLNESS", "content": "Patient presented at 1400 hours with acute diaphoresis.", "hours_ago": 2.0},
-    {"section": "VITAL SIGNS", "content": "Sinus tachycardia at 135 bpm, BP 165/95, SpO2 89% on room air.", "hours_ago": 1.5},
-    {"section": "MEDICATIONS", "content": "Administered 0.4 mg sublingual nitroglycerin and 5000 unit Heparin bolus.", "hours_ago": 1.0},
-    {"section": "LABORATORY RESULTS", "content": "Stat ECG shows ST-segment elevation in leads V2 through V4.", "hours_ago": 0.5}
+
+SEMANTIC_CHUNKS_DEFAULT: List[Dict[str, Any]] = [
+    {
+        "section": "CHIEF COMPLAINT",
+        "content": "Retro-sternal chest pain and shortness of breath.",
+        "hours_ago": 2.0,
+    },
+    {
+        "section": "HISTORY OF PRESENT ILLNESS",
+        "content": "Patient presented at 1400 hours with acute diaphoresis.",
+        "hours_ago": 2.0,
+    },
+    {
+        "section": "VITAL SIGNS",
+        "content": "Sinus tachycardia at 135 bpm, BP 165/95, SpO2 89% on room air.",
+        "hours_ago": 1.5,
+    },
+    {
+        "section": "MEDICATIONS",
+        "content": "Administered 0.4 mg sublingual nitroglycerin and 5000 unit Heparin bolus.",
+        "hours_ago": 1.0,
+    },
+    {
+        "section": "LABORATORY RESULTS",
+        "content": "Stat ECG shows ST-segment elevation in leads V2 through V4.",
+        "hours_ago": 0.5,
+    },
 ]
 
-_embedder_model = None
 
-def get_sentence_embedder(model_name: str = "all-MiniLM-L6-v2") -> SentenceTransformer:
-    """Caches and returns bi-encoder embedding model."""
-    global _embedder_model
-    if _embedder_model is None:
-        _embedder_model = SentenceTransformer(model_name)
-    return _embedder_model
-
-
-def build_vector_store(chunks: List[Dict[str, Any]] = None) -> Tuple[faiss.IndexFlatL2, SentenceTransformer, List[str], List[Dict[str, Any]]]:
-    """
-    Builds a local FAISS dense vector index from clinical chunks.
-    Returns (faiss_index, embedder, texts_embedded, original_chunks).
-    """
-    if not chunks:
-        chunks = SEMANTIC_CHUNKS_DEFAULT
-        
-    print(f"\n[Tier 3 RAG] 🧠 Building FAISS Dense Vector Store with {len(chunks)} chunks...")
-    embedder = get_sentence_embedder()
-    
-    # Format texts as "SECTION: Content" to preserve header metadata
-    texts_to_embed = [f"{c.get('section', 'CLINICAL')}: {c.get('content', '')}" for c in chunks]
-    
-    embeddings = embedder.encode(texts_to_embed, convert_to_numpy=True).astype("float32")
-    dimension = embeddings.shape[1]
-    
-    index = faiss.IndexFlatL2(dimension)
-    index.add(embeddings)
-    
-    print(f"   ✅ Indexed {index.ntotal} vectors (dimension {dimension}).")
-    return index, embedder, texts_to_embed, chunks
+def build_vector_store(
+    chunks: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Any, Any, List[str], List[Dict[str, Any]]]:
+    """Build a legacy batch view through the canonical dual-branch implementation."""
+    selected_chunks = chunks or SEMANTIC_CHUNKS_DEFAULT
+    with TemporaryDirectory(prefix="ana_rag_batch_") as store_dir:
+        store = ParallelDualBranchIndex(store_dir=store_dir)
+        store.add_chunks(selected_chunks)
+        canonical_chunks = [
+            store._canonical_chunk(chunk) for chunk in selected_chunks
+        ]
+        texts = [
+            f"{chunk['section']}: {chunk['content']}"
+            for chunk in canonical_chunks
+        ]
+        return store.faiss_index, store.embedder, texts, canonical_chunks
 
 
-def search_vector_store(query: str, index: faiss.IndexFlatL2, embedder: SentenceTransformer, chunks: List[Dict[str, Any]], k: int = 2) -> List[Dict[str, Any]]:
-    """Executes dense vector similarity search against the FAISS index."""
-    query_vector = embedder.encode([query], convert_to_numpy=True).astype("float32")
-    k = min(k, len(chunks))
-    distances, indices = index.search(query_vector, k)
-    
+def search_vector_store(
+    query: str,
+    index: Any,
+    embedder: Any,
+    chunks: List[Dict[str, Any]],
+    k: int = 2,
+) -> List[Dict[str, Any]]:
+    """Search a compatibility batch index using cosine similarity."""
+    if k <= 0 or not chunks:
+        return []
+    is_cuda = str(getattr(embedder, "device", "")).startswith("cuda")
+    if is_cuda:
+        from tier1_perception.inference_gate import GPU_INFERENCE_LOCK
+
+        with GPU_INFERENCE_LOCK:
+            query_embeddings = embedder.encode([query], convert_to_numpy=True)
+    else:
+        query_embeddings = embedder.encode([query], convert_to_numpy=True)
+    query_vector = np.asarray(query_embeddings, dtype="float32")
+    if query_vector.ndim == 1:
+        query_vector = query_vector.reshape(1, -1)
+    faiss.normalize_L2(query_vector)
+    scores, indices = index.search(query_vector, min(k, len(chunks)))
     retrieved = []
-    for dist, idx in zip(distances[0], indices[0]):
-        if 0 <= idx < len(chunks):
-            retrieved.append({
-                "chunk": chunks[idx],
-                "distance": float(dist),
-                "similarity_score": float(1.0 / (1.0 + dist))
-            })
+    for score, chunk_index in zip(scores[0], indices[0]):
+        if 0 <= chunk_index < len(chunks):
+            retrieved.append(
+                {
+                    "chunk": chunks[chunk_index],
+                    "distance": float(1.0 - score),
+                    "similarity_score": float(score),
+                }
+            )
     return retrieved
-
-if __name__ == "__main__":
-    idx, emb, texts, chks = build_vector_store()
-    res = search_vector_store("vital signs and ecg", idx, emb, chks)
-    for r in res:
-        print(f"[{r['chunk']['section']}] Dist: {r['distance']:.4f}")

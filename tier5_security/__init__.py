@@ -12,6 +12,12 @@ from .ledger_audit_pipeline import (
     anchor_note_to_ledger,
     verify_offchain_integrity
 )
+from .ledger_engine import (
+    CryptographicAuditLedger,
+    LedgerIntegrityError,
+    OffChainEncryptedVault,
+)
+from .sqlite_ledger import SQLiteAppendOnlyLedger, detect_ledger_backend
 
 __all__ = [
     "generate_clinical_hash",
@@ -21,4 +27,9 @@ __all__ = [
     "run_ledger_tamper_test",
     "anchor_note_to_ledger",
     "verify_offchain_integrity",
+    "CryptographicAuditLedger",
+    "LedgerIntegrityError",
+    "OffChainEncryptedVault",
+    "SQLiteAppendOnlyLedger",
+    "detect_ledger_backend",
 ]

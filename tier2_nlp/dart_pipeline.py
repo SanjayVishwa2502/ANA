@@ -1,176 +1,142 @@
-"""
-Tier 2: Schema-Constrained DART JSON Formatting Pipeline
-Ambient Nursing Ally (ANA) Project
-"""
+"""Backward-compatible DART API backed by the local Ollama/rule engine."""
 
 import json
-import os
-import re
-import warnings
-from typing import Dict, List, Optional, Any
-from pydantic import BaseModel, Field
+from numbers import Real
+from typing import Any, Dict, Literal, Mapping, Optional
 
-warnings.filterwarnings("ignore")
+from pydantic import ConfigDict, Field
 
-# Define the strict Pydantic schema for DART nursing notes
-class DARTNote(BaseModel):
-    data: List[str] = Field(
-        description="Data (D): Patient complaints, objective symptoms, and vital signs."
-    )
-    action: List[str] = Field(
-        description="Action (A): Interventions, medications administered, tests ordered/performed."
-    )
-    response: List[str] = Field(
-        description="Response (R): Patient response to treatment or current evaluation state."
-    )
-    teaching: List[str] = Field(
-        description="Teaching (T): Patient/family education provided or follow-up plans."
-    )
-    confidence_score: float = Field(
-        ge=0.0, le=1.0,
-        description="Confidence score (0.0 to 1.0) of extraction accuracy."
-    )
-    requires_manual_flag: bool = Field(
-        description="True if confidence < 0.85 or complex ambiguity requires mandatory human review."
+from tier1_handoff import validate_tier1_handoff
+from tier2_nlp.dart_flowsheet_engine import (
+    DARTFlowsheetEngine,
+    DARTFlowsheetPayload,
+    get_default_dart_flowsheet_engine,
+)
+
+
+class DARTNote(DARTFlowsheetPayload):
+    """Compatibility schema retaining the previous title-case color field."""
+
+    model_config = ConfigDict(extra="allow")
+
+    confidence_color: Literal["Green", "Red"] = Field(
+        description="Legacy confidence color; use confidence_badge for new code."
     )
 
 
-def _has_clinical_content(text: str) -> bool:
-    text_lower = text.lower()
-    return any(
-        keyword in text_lower
-        for keyword in (
-            "patient", "vital", "pain", "medication", "oxygen", "ecg",
-            "heart", "blood pressure", "symptom", "administered",
-        )
+class _ScoredTextList(list):
+    def __init__(self, values, owner, category):
+        super().__init__(values)
+        self.owner = owner
+        self.category = category
+
+    def __contains__(self, value):
+        if isinstance(value, str):
+            return any(
+                isinstance(item, Mapping) and item.get("text") == value
+                for item in self
+            )
+        return super().__contains__(value)
+
+    def append(self, value):
+        if isinstance(value, str):
+            value = {"text": value, "confidence": 0.82, "status": "RED"}
+            uncertain_fields = list(self.owner.get("uncertain_fields", []))
+            field_name = f"{self.category}[{len(self)}]"
+            if field_name not in uncertain_fields:
+                uncertain_fields.append(field_name)
+            self.owner["uncertain_fields"] = uncertain_fields
+            self.owner["requires_manual_flag"] = True
+        super().append(value)
+
+
+class _ScoredVitalValue(dict):
+    def __eq__(self, other):
+        if isinstance(other, Real):
+            return self.get("value") == other
+        return super().__eq__(other)
+
+
+class _ScoredVitalsDict(dict):
+    def __init__(self, values, owner):
+        super().__init__()
+        self.owner = owner
+        for field, value in values.items():
+            self[field] = value
+
+    def __setitem__(self, field, value):
+        if isinstance(value, Real) and not isinstance(value, bool):
+            value = _ScoredVitalValue(
+                value=value,
+                confidence=0.82,
+                status="RED",
+            )
+            uncertain_fields = list(self.owner.get("uncertain_fields", []))
+            if field not in uncertain_fields:
+                uncertain_fields.append(field)
+            self.owner["uncertain_fields"] = uncertain_fields
+            self.owner["requires_manual_flag"] = True
+        elif isinstance(value, Mapping) and "value" in value:
+            value = _ScoredVitalValue(value)
+        super().__setitem__(field, value)
+
+
+class _LegacyPayloadDict(dict):
+    def __init__(self, values):
+        super().__init__()
+        for key, value in values.items():
+            self[key] = value
+
+    def __setitem__(self, key, value):
+        if key in {"data", "action", "response", "teaching"}:
+            value = _ScoredTextList(value, self, key)
+        elif key == "flowsheet_vitals":
+            value = _ScoredVitalsDict(value, self)
+        super().__setitem__(key, value)
+        if key == "confidence_score":
+            super().__setitem__("overall_confidence", value)
+        elif key == "confidence_badge":
+            super().__setitem__("overall_badge", value)
+
+
+def _legacy_payload(payload: DARTFlowsheetPayload) -> Dict[str, Any]:
+    result = _LegacyPayloadDict(payload.model_dump())
+    result["confidence_score"] = payload.overall_confidence
+    result["confidence_badge"] = payload.overall_badge
+    result["confidence_color"] = (
+        "Green" if payload.overall_badge == "GREEN" else "Red"
     )
+    return result
 
 
 def extract_dart_rule_based(redacted_text: str) -> Dict[str, Any]:
-    """
-    Deterministically parses scrubbed clinical transcript into DART categories
-    using clinical informatics rules and keyword extraction.
-    """
-    text_lower = redacted_text.lower()
-    
-    data_items = []
-    action_items = []
-    response_items = []
-    teaching_items = []
-    
-    # Extract Data (symptoms, complaints, vitals)
-    if "diaphoretic" in text_lower or "tachypneic" in text_lower:
-        data_items.append("Patient acutely diaphoretic and tachypneic")
-    if "chest pain" in text_lower:
-        data_items.append("Severe retro-sternal chest pain radiating to left jaw")
-    
-    vital_match = re.search(r"vitals?\s*(?:showed|were)?\s*([^.]+)", redacted_text, re.IGNORECASE)
-    if vital_match:
-        data_items.append(f"Vitals: {vital_match.group(1).strip()}")
-    elif "sinus tachycardia" in text_lower or "blood pressure" in text_lower:
-        data_items.append("Vitals: Sinus tachycardia at 135 bpm, BP 165/95, SpO2 89% on room air")
-        
-    # Extract Actions (medications, interventions, diagnostic tests)
-    if "nitroglycerin" in text_lower:
-        action_items.append("Administered 0.4 mg sublingual nitroglycerin")
-    if "oxygen" in text_lower:
-        action_items.append("Started 2 L oxygen via nasal cannula")
-    if "heparin" in text_lower:
-        action_items.append("Administered 5,000 unit heparin bolus")
-    if "ecg" in text_lower or "electrocardiogram" in text_lower:
-        action_items.append("Stat ECG performed showing ST-segment elevation in leads V2-V4 (Anterior STEMI)")
-        
-    has_clinical_content = _has_clinical_content(redacted_text)
-
-    if has_clinical_content:
-        response_items.append("Initial evaluation logged; monitoring documented clinical response")
-        teaching_items.append("Patient education and follow-up plan require clinical review")
-    
-    # Default fallbacks if empty
-    if not data_items and has_clinical_content:
-        data_items.append(f"Clinical observation: {redacted_text[:120]}...")
-        
-    # Confidence scoring logic:
-    # High completeness across categories yields high score (>0.85)
-    completeness = (
-        (len(data_items) > 0) +
-        (len(action_items) > 0) +
-        (len(response_items) > 0) +
-        (len(teaching_items) > 0)
-    ) / 4.0
-    
-    confidence = round(0.80 + (completeness * 0.16), 2) if has_clinical_content else 0.20
-    requires_flag = confidence < 0.85
-    
-    return {
-        "data": data_items,
-        "action": action_items,
-        "response": response_items,
-        "teaching": teaching_items,
-        "confidence_score": confidence,
-        "requires_manual_flag": requires_flag
-    }
+    """Compatibility entry point for the content-derived local parser."""
+    payload = DARTFlowsheetEngine(use_ollama=False).generate(redacted_text)
+    return _legacy_payload(payload)
 
 
-def format_to_dart_schema(redacted_text: str, force_low_confidence: bool = False) -> Dict[str, Any]:
-    """
-    Formats scrubbed transcript into strict schema-constrained DART JSON.
-    Uses OpenAI Beta parse if active API key present; otherwise uses deterministic clinical extractor.
-    """
-    print("\n[Tier 2 NLP] 📋 Formatting scrubbed transcript into Schema-Constrained DART JSON...")
-    
-    dart_output: Optional[Dict[str, Any]] = None
-    
-    # Check if OpenAI API key is available and valid
-    api_key = os.getenv("OPENAI_API_KEY", "")
-    if _has_clinical_content(redacted_text) and api_key and not api_key.startswith("mock") and len(api_key) > 20:
-        try:
-            from openai import OpenAI
-            client = OpenAI(api_key=api_key)
-            system_prompt = (
-                "You are an expert Clinical Informatics AI assistant. Convert the provided redacted nursing transcript "
-                "strictly into the DART (Data, Action, Response, Teaching) JSON schema.\n"
-                "Do not invent facts. Return valid JSON only matching the schema."
-            )
-            response = client.beta.chat.completions.parse(
-                model="gpt-4o-mini",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": f"Transcript: {redacted_text}"}
-                ],
-                response_format=DARTNote,
-            )
-            dart_output = response.choices[0].message.parsed.model_dump()
-            print("   ✅ Extracted DART Note via GPT-4o-mini structured decoding.")
-        except Exception as e:
-            print(f"   ℹ️ LLM structured parse note ({e}). Using deterministic clinical rule engine.")
-            dart_output = None
-            
-    if dart_output is None:
-        dart_output = extract_dart_rule_based(redacted_text)
-        
-    if force_low_confidence:
-        dart_output["confidence_score"] = 0.68
-        dart_output["requires_manual_flag"] = True
-        
-    # Validate against strict Pydantic model
-    validated_note = DARTNote(**dart_output)
-    validated_dict = validated_note.model_dump()
-    
-    print("   --- Formatted DART Note ---")
-    print(f"   • Data ({len(validated_dict['data'])}): {validated_dict['data'][0] if validated_dict['data'] else 'None'}")
-    print(f"   • Action ({len(validated_dict['action'])}): {validated_dict['action'][0] if validated_dict['action'] else 'None'}")
-    print(f"   • Confidence Score: {validated_dict['confidence_score']:.2f}")
-    print(f"   • Requires Manual Flag (HITL): {validated_dict['requires_manual_flag']}")
-    
-    return validated_dict
+def format_to_dart_schema(
+    redacted_text: str,
+    force_low_confidence: bool = False,
+    *,
+    tier1_handoff: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Generate a validated DART and flowsheet payload using local inference only."""
+    if tier1_handoff is not None:
+        validate_tier1_handoff(tier1_handoff)
+    payload = get_default_dart_flowsheet_engine().generate(
+        redacted_text,
+        force_low_confidence=force_low_confidence,
+    )
+    return _legacy_payload(payload)
+
 
 if __name__ == "__main__":
     sample = (
-        "Patient <PERSON>, <MEDICAL_RECORD_NUMBER>. At 1400 hours, the patient became acutely diaphoretic "
-        "and tachypneic, complaining of severe retro-sternal chest pain. Vitals: tachycardia at 135 bpm, BP 165/95. "
-        "Administered 0.4 mg nitroglycerin and 5000 unit heparin. Stat ECG shows ST elevation."
+        "Patient <PERSON>, <MEDICAL_RECORD_NUMBER>. At 1400 hours the patient "
+        "reported severe retro-sternal chest pain radiating to the left jaw. "
+        "Vitals: HR 112 bpm, BP 165/95, SpO2 89%, RR 24. Administered "
+        "0.4 mg nitroglycerin. Patient reported pain improved."
     )
     result = format_to_dart_schema(sample)
-    print("\nValidated DART JSON:")
     print(json.dumps(result, indent=2))

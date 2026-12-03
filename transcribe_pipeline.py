@@ -1,24 +1,33 @@
-import whisper
-import time
-import warnings
-warnings.filterwarnings("ignore")
+"""Compatibility CLI for resilient audio loading, Silero-VAD, and Whisper."""
 
-def transcribe_audio(file_path):
-    print("Loading Whisper 'base' model for initial hardware test...")
-    model = whisper.load_model("base") 
-    
-    print(f"Transcribing '{file_path}'...")
+import argparse
+import time
+
+from tier1_perception.tier1_ingestion import (
+    load_audio_resilient,
+    segment_speech_silero,
+    transcribe_audio_samples,
+)
+
+
+def transcribe_audio(file_path: str, model_size: str = "base") -> str:
+    """Transcribe a caller-provided WAV/MP3 after shared audio normalization."""
+    print(f"Loading Whisper '{model_size}' model...")
+    audio, _ = load_audio_resilient(file_path)
+    segmented_audio, _ = segment_speech_silero(audio)
     start_time = time.time()
-    
-    # fp16=False prevents warnings if running on CPU; your GPU will still accelerate it
-    result = model.transcribe(file_path, fp16=False) 
-    end_time = time.time()
-    
+    transcript = transcribe_audio_samples(segmented_audio, model_size)
+    elapsed = round(time.time() - start_time, 2)
+
     print("\n--- Transcription Result ---")
-    print(result["text"].strip())
-    print(f"----------------------------")
-    print(f"Time taken: {round(end_time - start_time, 2)} seconds")
+    print(transcript)
+    print(f"Time taken: {elapsed} seconds")
+    return transcript
+
 
 if __name__ == "__main__":
-    # We are now feeding the CLEANED audio from Step 1.1 into Whisper
-    transcribe_audio("segmented_audio.mp3")
+    parser = argparse.ArgumentParser(description="Transcribe a WAV or MP3 recording.")
+    parser.add_argument("audio_path", help="Path to the audio recording.")
+    parser.add_argument("--model-size", default="base")
+    arguments = parser.parse_args()
+    transcribe_audio(arguments.audio_path, arguments.model_size)

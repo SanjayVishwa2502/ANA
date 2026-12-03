@@ -1,34 +1,35 @@
-"""
-Tier 1: Multimodal Visual Chart & Flowsheet Batch Parser (Qwen2-VL Simulation)
-Ambient Nursing Ally (ANA) Project
-"""
+"""Compatibility async entry point for visual chart background jobs."""
 
-import time
-from typing import Dict, Any
+from os import PathLike
+from typing import Any, Callable, Dict, Optional, Sequence, Union
 
-def parse_visual_chart_async(chart_image_path: str = "mock_vital_monitor.png") -> Dict[str, Any]:
-    """
-    Simulates asynchronous visual parsing of bedside vital monitors and physical flowsheets
-    using Vision-Language Models (Qwen2-VL) without blocking GPU audio pipeline.
-    """
-    print(f"\n[Tier 1 Perception] 👁️ Async VLM Chart Parsing: '{chart_image_path}'...")
-    
-    # Mock extracted telemetry data from monitor display
-    parsed_telemetry = {
-        "device_type": "Bedside Monitor Philips IntelliVue",
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "extracted_parameters": {
-            "heart_rate_bpm": 135,
-            "blood_pressure_sys_dia": "165/95",
-            "spo2_percent": 89,
-            "respiratory_rate_bpm": 26,
-            "ecg_rhythm": "Sinus Tachycardia with ST elevation"
-        },
-        "ocr_confidence": 0.98
-    }
-    
-    print(f"   ✅ VLM extracted {len(parsed_telemetry['extracted_parameters'])} telemetry points from display.")
-    return parsed_telemetry
+from tier1_perception.audio_pipeline import PatientContextAnchor
+from tier1_perception.offline_edge_buffer import OfflineEdgeBuffer
+from tier1_perception.tier1_ingestion import Tier1IngestionController
 
-if __name__ == "__main__":
-    print(parse_visual_chart_async())
+VisualInput = Union[str, bytes, PathLike[str]]
+
+
+async def parse_visual_chart_async(
+    image_batch: Union[VisualInput, Sequence[VisualInput]],
+    *,
+    anchor_session: Optional[PatientContextAnchor] = None,
+    selected_patient_id: Optional[str] = None,
+    edge_buffer: Optional[OfflineEdgeBuffer] = None,
+    edge_pipeline_callback: Optional[Callable[[bytes, Dict[str, Any]], Any]] = None,
+    is_online: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Capture a visual batch through the shared online/offline Tier 1 controller."""
+    if not image_batch:
+        raise ValueError("At least one chart image is required.")
+
+    controller = Tier1IngestionController(
+        anchor_session=anchor_session,
+        edge_buffer=edge_buffer,
+        edge_pipeline_callback=edge_pipeline_callback,
+    )
+    return controller.submit_visual_chart_async(
+        image_batch,
+        selected_patient_id=selected_patient_id,
+        is_online=is_online,
+    )

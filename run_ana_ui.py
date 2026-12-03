@@ -21,6 +21,9 @@ if hasattr(sys.stderr, "reconfigure"):
 from web_ui.app import app
 
 def main():
+    from main.ana_master_pipeline import process_offline_edge_payload
+    from tier1_perception.offline_edge_buffer import get_default_offline_edge_buffer
+
     port = int(os.environ.get("PORT", 8080))
     print("\n" + "=" * 76)
     print("🏥  AMBIENT NURSING ALLY (ANA) — CLINICAL CONSOLE & ACOUSTIC INGESTION")
@@ -35,8 +38,13 @@ def main():
     print("-" * 76)
     print(f"🌐  Open your browser at: http://127.0.0.1:{port}")
     print("=" * 76 + "\n")
-    
-    app.run(host="127.0.0.1", port=port, debug=False)
+
+    edge_buffer = get_default_offline_edge_buffer()
+    edge_buffer.start_auto_flush(process_offline_edge_payload)
+    try:
+        app.run(host="127.0.0.1", port=port, debug=False)
+    finally:
+        edge_buffer.stop_auto_flush()
 
 if __name__ == "__main__":
     main()

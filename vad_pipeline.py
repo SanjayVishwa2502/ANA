@@ -1,36 +1,38 @@
-import torch
-import warnings
-warnings.filterwarnings("ignore")
+"""Compatibility CLI for the shared Tier 1 audio loader and Silero-VAD."""
 
-def run_vad(file_path):
-    print("Loading Silero-VAD model...")
-    # Load the model directly from the PyTorch Hub
-    model, utils = torch.hub.load(repo_or_dir='snakers4/silero-vad',
-                                  model='silero_vad',
-                                  force_reload=False,
-                                  trust_repo=True)
-    
-    (get_speech_timestamps, save_audio, read_audio, VADIterator, collect_chunks) = utils
-    
-    print(f"Reading '{file_path}'...")
-    # Silero VAD processes audio best at a 16000 Hz sampling rate
-    wav = read_audio(file_path, sampling_rate=16000)
-    
-    print("Analyzing audio for speech...")
-    speech_timestamps = get_speech_timestamps(wav, model, sampling_rate=16000)
-    
-    print("\n--- Speech Segments Detected ---")
-    for segment in speech_timestamps:
-        print(f"Speech found from sample {segment['start']} to {segment['end']}")
-        
-    if speech_timestamps:
-        output_file = 'segmented_audio.wav'
-        # Collects the chunks of speech and saves them into a new file
-        save_audio(output_file, collect_chunks(speech_timestamps, wav), sampling_rate=16000)
-        print(f"\nSuccess! Saved filtered speech to '{output_file}'")
-    else:
-        print("\nNo speech detected in the audio file.")
+import argparse
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from tier1_perception.tier1_ingestion import (
+    load_audio_resilient,
+    segment_speech_silero,
+)
+
+
+def run_vad(
+    file_path: str,
+    output_path: Optional[str] = None,
+) -> Tuple[np.ndarray, List[Dict[str, int]]]:
+    """Load a user-provided WAV/MP3 and return normalized speech segments."""
+    audio, _ = load_audio_resilient(file_path)
+    segmented_audio, timestamps = segment_speech_silero(audio)
+    if output_path:
+        from scipy.io import wavfile
+
+        wavfile.write(
+            output_path,
+            16000,
+            (segmented_audio * 32767).astype(np.int16),
+        )
+    return segmented_audio, timestamps
+
 
 if __name__ == "__main__":
-    # Ensure your recorded audio file matches this name
-    run_vad("mock_audio.wav")
+    parser = argparse.ArgumentParser(description="Run ANA Silero-VAD on an audio file.")
+    parser.add_argument("audio_path", help="Path to a WAV or MP3 recording.")
+    parser.add_argument("--output", help="Optional path for the normalized segmented WAV.")
+    arguments = parser.parse_args()
+    _, segments = run_vad(arguments.audio_path, arguments.output)
+    print(f"Detected {len(segments)} speech segment(s).")

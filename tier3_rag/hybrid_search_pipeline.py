@@ -1,40 +1,42 @@
-"""
-Tier 3: Hybrid RAG Pipeline (BM25 + FAISS + RRF + Cross-Encoder + Temporal Decay)
-Ambient Nursing Ally (ANA) Project
-"""
+"""Compatibility API delegating hybrid retrieval to the temporal RAG engine."""
 
 import math
-import numpy as np
-import faiss
-from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer, CrossEncoder
-import warnings
-from typing import List, Dict, Any, Optional
+from datetime import datetime, timezone
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, List, Optional
 
-from .vector_store_pipeline import build_vector_store, SEMANTIC_CHUNKS_DEFAULT
-
-warnings.filterwarnings("ignore")
-
-_cross_encoder_model = None
-
-def get_cross_encoder(model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2") -> CrossEncoder:
-    """Caches and returns cross-encoder re-ranking model."""
-    global _cross_encoder_model
-    if _cross_encoder_model is None:
-        _cross_encoder_model = CrossEncoder(model_name)
-    return _cross_encoder_model
+from .dual_branch_index import (
+    ParallelDualBranchIndex,
+    get_default_dual_branch_index,
+)
+from .semantic_chunker import SemanticSectionChunker
+from .temporal_rag_engine import (
+    TemporalHybridRAGEngine,
+    get_default_temporal_rag_engine,
+)
+from .vector_store_pipeline import SEMANTIC_CHUNKS_DEFAULT
 
 
-def calculate_temporal_decay(hours_ago: float, half_life_hours: float = 6.0) -> float:
-    """
-    Computes exponential time-decay weight for clinical shift notes.
-    Ensures recent nursing observations during a 12-hour shift are scored higher than older notes.
-    Score = exp(-ln(2) * hours_ago / half_life_hours)
-    """
-    if hours_ago <= 0:
-        return 1.0
-    decay = math.exp(-0.69315 * (hours_ago / half_life_hours))
-    return max(0.2, min(1.0, decay))
+def calculate_temporal_decay(
+    hours_ago: float,
+    half_life_hours: float = 12.0,
+) -> float:
+    """Return an exact exponential decay weight with the requested half-life."""
+    return math.exp(
+        -(math.log(2.0) / half_life_hours) * max(0.0, hours_ago)
+    )
+
+
+def _compatibility_engine(
+    store: ParallelDualBranchIndex,
+    use_cross_encoder: bool,
+) -> TemporalHybridRAGEngine:
+    if use_cross_encoder:
+        return TemporalHybridRAGEngine(dual_branch_index=store)
+    return TemporalHybridRAGEngine(
+        dual_branch_index=store,
+        cross_encoder_fn=lambda pairs: [0.0] * len(pairs),
+    )
 
 
 def run_hybrid_search(
@@ -42,113 +44,123 @@ def run_hybrid_search(
     chunks: Optional[List[Dict[str, Any]]] = None,
     top_k: int = 3,
     use_cross_encoder: bool = True,
-    apply_temporal_decay: bool = True
+    apply_temporal_decay: bool = True,
+    patient_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Executes multi-stage Hybrid Retrieval:
-    1. Sparse BM25 Lexical Search
-    2. Dense FAISS Vector Search
-    3. Reciprocal Rank Fusion (RRF, k=60)
-    4. Temporal Time-Decay Re-Weighting
-    5. Cross-Encoder Full Attention Re-Ranking
-    """
-    if not chunks:
-        chunks = SEMANTIC_CHUNKS_DEFAULT
-        
-    print(f"\n[Tier 3 RAG] 🔍 Executing Hybrid Search (BM25 + FAISS + RRF + Cross-Encoder)...")
-    print(f"   Query: '{query}' across {len(chunks)} clinical note chunks.")
-    
-    # Format documents
-    documents = [f"{c.get('section', 'CLINICAL')}: {c.get('content', '')}" for c in chunks]
-    
-    # 1. Sparse BM25 Indexing & Search
-    tokenized_docs = [doc.lower().split() for doc in documents]
-    bm25 = BM25Okapi(tokenized_docs)
-    
-    tokenized_query = query.lower().split()
-    bm25_scores = bm25.get_scores(tokenized_query)
-    bm25_ranked_indices = np.argsort(bm25_scores)[::-1]
-    
-    # 2. Dense FAISS Indexing & Search
-    faiss_index, embedder, _, _ = build_vector_store(chunks)
-    query_vector = embedder.encode([query], convert_to_numpy=True).astype("float32")
-    k_dense = len(chunks)
-    _, faiss_indices = faiss_index.search(query_vector, k_dense)
-    dense_ranked_indices = faiss_indices[0]
-    
-    # 3. Reciprocal Rank Fusion (RRF with k=60)
-    rrf_k = 60
-    rrf_scores = {}
-    
-    for rank, idx in enumerate(bm25_ranked_indices):
-        rrf_scores[idx] = rrf_scores.get(idx, 0.0) + (1.0 / (rrf_k + rank + 1))
-        
-    for rank, idx in enumerate(dense_ranked_indices):
-        rrf_scores[idx] = rrf_scores.get(idx, 0.0) + (1.0 / (rrf_k + rank + 1))
-        
-    # Apply Temporal Context Decay if chunk has time metadata
-    if apply_temporal_decay:
-        for idx in rrf_scores:
-            hours_ago = float(chunks[idx].get("hours_ago", 1.0))
-            decay_factor = calculate_temporal_decay(hours_ago)
-            rrf_scores[idx] = rrf_scores[idx] * (0.8 + 0.2 * decay_factor)
-            
-    fused_candidate_indices = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)
-    top_candidates = fused_candidate_indices[:min(top_k + 2, len(chunks))]
-    
-    print(f"   RRF fused {len(top_candidates)} top candidate sections for re-ranking.")
-    
-    # 4. Cross-Encoder Re-Ranking
-    ranked_results: List[Dict[str, Any]] = []
-    
-    if use_cross_encoder:
-        try:
-            cross_encoder = get_cross_encoder()
-            pairs = [[query, documents[idx]] for idx in top_candidates]
-            cross_scores = cross_encoder.predict(pairs)
-            
-            scored_candidates = sorted(
-                zip(top_candidates, cross_scores),
-                key=lambda x: x[1],
-                reverse=True
+    """Preserve the legacy search shape while using temporal hybrid ranking."""
+    if top_k <= 0:
+        return {
+            "query": query,
+            "patient_id": patient_id,
+            "results": [],
+            "total_indexed": 0,
+            "latency_ms": 0.0,
+        }
+    selected_chunks = SEMANTIC_CHUNKS_DEFAULT if chunks is None else chunks
+    scoped_patient_id = patient_id or next(
+        (
+            chunk.get("patient_id")
+            for chunk in selected_chunks
+            if chunk.get("patient_id")
+        ),
+        "UNKNOWN",
+    )
+    use_shared_store = patient_id is not None or any(
+        chunk.get("patient_id") for chunk in selected_chunks
+    )
+
+    if use_shared_store:
+        engine = (
+            get_default_temporal_rag_engine()
+            if use_cross_encoder
+            else _compatibility_engine(
+                get_default_dual_branch_index(device="cpu"),
+                use_cross_encoder=False,
             )
-            
-            for rank, (doc_idx, score) in enumerate(scored_candidates[:top_k], 1):
-                chunk = chunks[doc_idx]
-                ranked_results.append({
-                    "rank": rank,
-                    "section": chunk.get("section", "CLINICAL"),
-                    "content": chunk.get("content", ""),
-                    "hours_ago": chunk.get("hours_ago", 1.0),
-                    "cross_encoder_score": float(score),
-                    "rrf_score": float(rrf_scores[doc_idx])
-                })
-        except Exception as e:
-            print(f"   ⚠️ Cross-encoder note ({e}). Using RRF ranking.")
-            ranked_results = []
-            
-    if not ranked_results:
-        # Fallback to pure RRF ranking if cross-encoder was skipped
-        for rank, doc_idx in enumerate(top_candidates[:top_k], 1):
-            chunk = chunks[doc_idx]
-            ranked_results.append({
+        )
+        if chunks is not None:
+            engine.dual_branch_index.add_chunks(chunks)
+        return _run_with_engine(
+            engine,
+            query,
+            scoped_patient_id,
+            top_k,
+            apply_temporal_decay,
+        )
+
+    with TemporaryDirectory(prefix="ana_rag_hybrid_") as store_dir:
+        store = ParallelDualBranchIndex(store_dir=store_dir, device="cpu")
+        engine = _compatibility_engine(store, use_cross_encoder)
+        if selected_chunks:
+            indexed_chunks = [
+                {
+                    **chunk,
+                    "patient_id": chunk.get("patient_id", "UNKNOWN"),
+                    "timestamp_utc": chunk.get("timestamp_utc")
+                    or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                }
+                for chunk in selected_chunks
+            ]
+            engine.dual_branch_index.add_chunks(indexed_chunks)
+        return _run_with_engine(
+            engine,
+            query,
+            scoped_patient_id,
+            top_k,
+            apply_temporal_decay,
+        )
+
+
+def _run_with_engine(
+    engine: TemporalHybridRAGEngine,
+    query: str,
+    patient_id: str,
+    top_k: int,
+    apply_temporal_decay: bool,
+) -> Dict[str, Any]:
+    output = engine.retrieve_ranked_context(
+        query=query,
+        patient_id=patient_id,
+        top_k=top_k,
+    )
+    results = []
+    for rank, result in enumerate(output["results"], 1):
+        final_score = result["final_score"]
+        if not apply_temporal_decay:
+            final_score = result["ce_norm"]
+        results.append(
+            {
+                **result,
                 "rank": rank,
-                "section": chunk.get("section", "CLINICAL"),
-                "content": chunk.get("content", ""),
-                "hours_ago": chunk.get("hours_ago", 1.0),
-                "cross_encoder_score": 0.0,
-                "rrf_score": float(rrf_scores[doc_idx])
-            })
-            
-    print(f"   ✅ Top match: [{ranked_results[0]['section']}] - '{ranked_results[0]['content'][:60]}...'")
-    
+                "score": final_score,
+                "hours_ago": result["age_hours"],
+                "cross_encoder_score": result["ce_score"],
+                "final_score": final_score,
+            }
+        )
+    if not apply_temporal_decay:
+        results.sort(key=lambda result: result["final_score"], reverse=True)
     return {
-        "query": query,
-        "results": ranked_results,
-        "total_indexed": len(chunks)
+        **output,
+        "results": results,
+        "total_indexed": len(engine.dual_branch_index.chunks_metadata),
     }
 
+
 if __name__ == "__main__":
-    out = run_hybrid_search("vital signs and ecg findings")
-    for r in out["results"]:
-        print(f"Rank {r['rank']} [{r['section']}] Score: {r['cross_encoder_score']:.4f}")
+    output = run_hybrid_search(
+        "vital signs and ECG findings",
+        chunks=SemanticSectionChunker().chunk_clinical_document(
+            "VITAL SIGNS: BP 165/95, HR 135, SpO2 89%.\n"
+            "LABORATORY RESULTS: ST-segment elevation in leads V2-V4.",
+            patient_id="MRN_DEMO",
+        ),
+        patient_id="MRN_DEMO",
+        use_cross_encoder=False,
+    )
+    print(f"Query latency: {output['latency_ms']:.2f} ms")
+    for result in output["results"]:
+        print(
+            f"[{result['section']}] score={result['final_score']:.4f} "
+            f"content={result['content']}"
+        )

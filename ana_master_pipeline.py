@@ -17,7 +17,10 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from main.ana_master_pipeline import (
     ANAPipelineState,
+    approve_hitl_submission,
     build_ana_master_graph,
+    query_patient_history,
+    reject_hitl_submission,
     run_ana_master_pipeline,
     run_comprehensive_demo
 )

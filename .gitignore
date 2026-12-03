@@ -1,13 +1,66 @@
-# Project documents
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Virtual environments and packaging output
+.venv/
+venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+.edge_secret.key
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local datasets, research documents, and application state
+datasets/
+[Mm][Ii][Mm][Ii][Cc]*
 Documents/
 docs/
+offline_cache/
+rag_store/
+fhir_store/
+ledger_store/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
 
-# Python virtual environments
-venv/
-.venv/
+# Downloaded model weights
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
 
-# MIMIC dataset files
-[Mm][Ii][Mm][Ii][Cc]*
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
 
-# Local and synthetic datasets
-datasets/
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+.idea/
+node_modules/
+
+# Go test/build output
+*.test
+coverage.out
