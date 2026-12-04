@@ -180,6 +180,8 @@ let gateRecorder = null;
 let scribeRecorder = null;
 let gateCamera = null;
 let cockpitCamera = null;
+let pendingScribeAudioBase64 = null;
+let pendingScribeAudioPromise = null;
 
 function initMedia() {
   gateRecorder = new ClinicalAudioRecorder({
@@ -903,23 +905,45 @@ async function handleIngestObservation({ audioBase64 = null } = {}) {
     showToast("Session is unanchored. Anchor a patient MRN first.", "error");
     return;
   }
-  const text = el("scribeTextInput").value.trim();
-  if (audioBase64 === null && !text) {
-    showToast("Dictate or enter clinical observation text first.", "error");
-    return;
-  }
-
   const btn = el("stageIngestBtn");
   btn.disabled = true;
-  el("scribeStatusBadge").textContent = "Staging via Tier 1 & 2...";
   try {
+    let stagedAudioBase64 = audioBase64;
+    if (stagedAudioBase64 === null && scribeRecorder?.isRecording) {
+      const recording = await scribeRecorder.stop();
+      stagedAudioBase64 = recording?.base64 ?? null;
+    }
+
+    if (stagedAudioBase64 === null) {
+      stagedAudioBase64 = pendingScribeAudioPromise
+        ? await pendingScribeAudioPromise
+        : null;
+    }
+    if (stagedAudioBase64 === null) {
+      stagedAudioBase64 = pendingScribeAudioBase64;
+    }
+    const text = el("scribeTextInput").value.trim();
+    if (stagedAudioBase64 === null && !text) {
+      showToast("Dictate or enter clinical observation text first.", "error");
+      return;
+    }
+
+    el("scribeStatusBadge").textContent = "Staging via Tier 1 & 2...";
     const res = await anaApi.ingestObservation({
       sessionId: appState.sessionId,
       nurseId: appState.nurseId,
-      audioOrText: audioBase64 === null ? text : null,
-      audioBase64,
+      audioOrText: stagedAudioBase64 === null ? text : null,
+      audioBase64: stagedAudioBase64,
     });
     appState.stagedDart = cloneDartPayload(res.staged_dart);
+    el("scribeTranscriptOutput").value = res.transcript || text;
+    if (stagedAudioBase64 !== null && !text) {
+      el("scribeTextInput").value = res.transcript || "";
+    }
+    if (stagedAudioBase64 !== null) {
+      pendingScribeAudioBase64 = null;
+      pendingScribeAudioPromise = null;
+    }
     el("scribeStatusBadge").textContent = "Staged (Pre-Save HITL Review)";
     renderAll();
     showToast("Observation staged for HITL review (no EHR/RAG write yet).", "success");
@@ -1153,6 +1177,9 @@ async function handleEndSession() {
   // Clear DOM inputs & patient-scoped outputs
   el("verbalAnchorInput").value = "";
   el("scribeTextInput").value = "";
+  el("scribeTranscriptOutput").value = "";
+  pendingScribeAudioBase64 = null;
+  pendingScribeAudioPromise = null;
   el("ragResultBox").classList.add("hidden");
   el("ragAnswerText").textContent = "";
   el("ragSourcesList").innerHTML = "";
@@ -1573,6 +1600,44 @@ function wireEvents() {
 
   el("stageIngestBtn").addEventListener("click", () => handleIngestObservation());
 
+  const scribeAudioUpload = el("scribeAudioUpload");
+  if (scribeAudioUpload) {
+    scribeAudioUpload.addEventListener("change", async (event) => {
+      const input = event.currentTarget;
+      const file = input.files?.[0];
+      if (!file) return;
+      try {
+        if (!isUnlocked()) {
+          showToast("Anchor a patient before uploading clinical audio.", "error");
+          return;
+        }
+        if (!file.size) {
+          showToast("Choose a non-empty audio file.", "error");
+          return;
+        }
+        if (file.size > 35 * 1024 * 1024) {
+          showToast("Demo audio files must be 35 MB or smaller.", "error");
+          return;
+        }
+        const stageButton = el("stageIngestBtn");
+        stageButton.disabled = true;
+        el("scribeStatusBadge").textContent = "Preparing audio upload...";
+        pendingScribeAudioPromise = blobToBase64(file);
+        pendingScribeAudioBase64 = await pendingScribeAudioPromise;
+        el("scribeTranscriptOutput").value = "";
+        el("scribeStatusBadge").textContent = `Audio ready: ${file.name}. Click Stage Clinical Observation to process.`;
+        showToast("Audio loaded. Click Stage Clinical Observation to transcribe and stage it.", "success");
+      } catch (err) {
+        pendingScribeAudioBase64 = null;
+        pendingScribeAudioPromise = null;
+        showToast(err.message, "error");
+      } finally {
+        el("stageIngestBtn").disabled = !isUnlocked();
+        input.value = "";
+      }
+    });
+  }
+
   el("scribeRecordBtn").addEventListener("click", async () => {
     try {
       await scribeRecorder.start();
@@ -1585,7 +1650,10 @@ function wireEvents() {
     try {
       const res = await scribeRecorder.stop();
       if (res?.base64) {
-        await handleIngestObservation({ audioBase64: res.base64 });
+        pendingScribeAudioBase64 = res.base64;
+        pendingScribeAudioPromise = null;
+        el("scribeTranscriptOutput").value = "";
+        el("scribeStatusBadge").textContent = "Recording ready. Click Stage Clinical Observation to process.";
       }
     } catch (err) {
       showToast(err.message, "error");

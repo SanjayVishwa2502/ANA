@@ -153,7 +153,7 @@
               Patient Context Gate Active (NPSG.01.01.01 Two-Identifier Safety Lock)
             </div>
             <div class="gate-banner-sub">
-              Clinical transcription, DART charting, longitudinal RAG queries, and EHR saves are strictly locked until a patient MRN and nurse write grant are verified.
+              Clinical transcription, DART charting, longitudinal RAG queries, and EHR saves are strictly locked until a patient MRN and nurse write grant are verified. After anchoring, choose Ambient ASR &amp; Scribe in the left menu to record or upload demo audio.
             </div>
           </div>
           <span class="pill pill-amber">STAGE 1 · UNANCHORED</span>
@@ -331,7 +331,7 @@
                         🎙️ Start Ambient Scribe
                       </button>
                       <button type="button" class="btn btn-danger btn-sm hidden" id="scribeStopBtn">
-                        ⏹ Stop &amp; Stage Audio
+                        ⏹ Stop Recording
                       </button>
                       <span id="scribeStatusText" style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">
                         Silero-VAD + Whisper ASR (16 kHz PCM)
@@ -342,10 +342,28 @@
                 </div>
 
                 <div>
+                  <label for="scribeTranscriptOutput" style="display: block; font-size: 12px; font-weight: 700; margin-bottom: 4px;">
+                    Transcribed Audio
+                  </label>
+                  <textarea id="scribeTranscriptOutput" class="textarea" rows="3" readonly
+                    placeholder="Processed speech will appear here after you click Stage Clinical Observation."></textarea>
+                </div>
+
+                <div>
                   <label for="scribeTextInput" style="display: block; font-size: 12px; font-weight: 700; margin-bottom: 4px;">
                     Clinical Dictation / Verbal Rollback Input (<span class="mono">audio_or_text</span>)
                   </label>
                   <textarea id="scribeTextInput" class="textarea" rows="3" placeholder="Dictate clinical observations, interventions, response, teaching, and vitals..."></textarea>
+                </div>
+
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                  <label class="btn btn-subtle btn-sm" for="scribeAudioUpload" style="cursor: pointer;">
+                    Upload Audio (Demo Only)
+                    <input id="scribeAudioUpload" type="file" accept="audio/*" class="hidden" />
+                  </label>
+                  <span style="font-size: 12px; color: var(--text-secondary);">
+                    Demo clips only: audio upload is not suitable for real clinical implementation.
+                  </span>
                 </div>
 
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">

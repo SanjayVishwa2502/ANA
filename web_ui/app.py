@@ -951,7 +951,7 @@ def ingest_patient_observation():
         audio_or_text = model.audio_or_text
         if model.audio_base64 is not None:
             audio_or_text = _decode_base64(model.audio_base64)
-        result = manager.ingest_clinical_observation(
+        transcript, result = manager.ingest_clinical_observation_with_transcript(
             model.session_id, audio_or_text
         )
         state = manager.get_session_state(model.session_id, nurse_id)
@@ -960,6 +960,7 @@ def ingest_patient_observation():
         response = IngestResponse(
             patient_id=state.patient_id,
             encounter_id=state.encounter_id,
+            transcript=transcript,
             staged_dart=result,
         )
         return jsonify(response.model_dump(mode="json")), 200

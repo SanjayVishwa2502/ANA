@@ -64,3 +64,5 @@ node_modules/
 # Go test/build output
 *.test
 coverage.out
+
+ANA_MASTER_TECHNICAL_DOCUMENTATION.md

@@ -105,6 +105,7 @@ class IngestResponse(BaseModel):
     status: Literal["STAGED"] = "STAGED"
     patient_id: str
     encounter_id: str
+    transcript: str
     staged_dart: dict[str, Any]
 
 
@@ -658,6 +659,14 @@ class PatientSessionOrchestrator:
     def ingest_clinical_observation(
         self, session_id: str, audio_or_text: Any
     ) -> dict[str, Any]:
+        _, dart = self.ingest_clinical_observation_with_transcript(
+            session_id, audio_or_text
+        )
+        return dart
+
+    def ingest_clinical_observation_with_transcript(
+        self, session_id: str, audio_or_text: Any
+    ) -> tuple[str, dict[str, Any]]:
         try:
             session = self._session(session_id)
         except KeyError as error:
@@ -679,7 +688,7 @@ class PatientSessionOrchestrator:
             dart = self._get_dart_engine().generate(redacted).model_dump(mode="json")
             session.staged_dart = dart
             self._merge_vision_vitals(session)
-            return json.loads(json.dumps(session.staged_dart))
+            return transcript, json.loads(json.dumps(session.staged_dart))
 
     def enqueue_offline_observation(
         self, session_id: str, audio_or_text: str

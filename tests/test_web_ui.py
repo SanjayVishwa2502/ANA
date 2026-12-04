@@ -1,8 +1,10 @@
 """Focused tests for web UI input-mode validation."""
 
+import base64
 import io
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from web_ui.app import app
@@ -207,6 +209,48 @@ class TestWebUI(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b'id="dartVitalsList"', response.data)
         self.assertIn(b'id="historicalQueryPanel"', response.data)
+
+    def test_dashboard_marks_audio_upload_as_demo_only(self):
+        response = self.client.get("/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="scribeAudioUpload"', response.data)
+        self.assertIn(b'Upload Audio (Demo Only)', response.data)
+        self.assertIn(b'id="scribeTranscriptOutput"', response.data)
+        self.assertIn(
+            b'audio upload is not suitable for real clinical implementation',
+            response.data,
+        )
+
+    @patch("web_ui.app._get_patient_session_manager")
+    def test_ingest_returns_audio_transcript_with_staged_observation(self, get_manager):
+        manager = Mock()
+        manager.ingest_clinical_observation_with_transcript.return_value = (
+            "Patient reports pain 2/10.",
+            {"data": [{"text": "Patient reports pain 2/10."}]},
+        )
+        manager.get_session_state.return_value = SimpleNamespace(
+            patient_id="MRN48291",
+            encounter_id="ENC-2026-002",
+        )
+        get_manager.return_value = manager
+
+        response = self.client.post(
+            "/api/session/ingest",
+            headers={"X-Nurse-Id": "Nurse_Auth_8841"},
+            json={
+                "session_id": "session-123",
+                "audio_base64": base64.b64encode(b"recorded audio").decode("ascii"),
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertEqual(payload["transcript"], "Patient reports pain 2/10.")
+        self.assertEqual(payload["staged_dart"]["data"][0]["text"], "Patient reports pain 2/10.")
+        manager.ingest_clinical_observation_with_transcript.assert_called_once_with(
+            "session-123", b"recorded audio"
+        )
 
     def test_approve_endpoint_rejects_malformed_edited_payload(self):
         response = self.client.post(
