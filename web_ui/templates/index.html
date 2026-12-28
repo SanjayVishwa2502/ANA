@@ -589,8 +589,12 @@
                     Verify Integrity
                   </button>
                   <button type="button" class="btn btn-danger" id="simulateTamperBtn" style="flex: 1;">
-                    TEST TAMPER
+                    SIMULATE TAMPER
                   </button>
+                </div>
+                <div style="font-size: 11px; color: var(--text-muted);">
+                  Verify checks the saved DART payload. Simulate Tamper changes only a temporary copy;
+                  hash-only audit events do not have payloads to test.
                 </div>
 
                 <div id="auditVerifyResultBox" class="alert-box hidden"></div>

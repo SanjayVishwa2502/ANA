@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import numpy as np
+import requests
 
 from main.ana_master_pipeline import node_tier3_hybrid_rag, query_patient_history
 from tier3_rag.dual_branch_index import ParallelDualBranchIndex, clinical_tokenize
@@ -12,6 +13,7 @@ from tier3_rag.rag_evaluator import (
     run_ragas_evaluation,
 )
 from tier3_rag.temporal_rag_engine import (
+    LocalAnswerModelUnavailableError,
     TemporalHybridRAGEngine,
     calculate_decay_weight,
 )
@@ -225,12 +227,278 @@ class TestTemporalHybridRAG(unittest.TestCase):
                     "latest vitals", "MRN48291"
                 )
 
-        self.assertNotIn("Chronic kidney disease", unsupported["answer"])
-        self.assertIn("BP 165/95", unsupported["answer"])
+        self.assertEqual(
+            unsupported["answer"],
+            f"VITAL SIGNS ({timestamp}): BP 165/95, HR 135.",
+        )
         self.assertEqual(
             grounded["answer"],
             f"VITAL SIGNS ({timestamp}): BP 165/95, HR 135.",
         )
+
+    def test_no_information_for_latest_bp_returns_only_latest_bp(self):
+        older_bp = {
+            "section": "VITAL SIGNS",
+            "timestamp_utc": "2026-12-01T12:00:00Z",
+            "content": "BP 165/95, HR 135.",
+        }
+        newer_bp = {
+            "section": "VITAL SIGNS",
+            "timestamp_utc": "2026-12-02T08:00:00Z",
+            "content": "Blood pressure: 148/88 mmHg.",
+        }
+        unrelated_source = {
+            "section": "DART DATA",
+            "timestamp_utc": "2026-12-02T07:00:00Z",
+            "content": "Patient reports dizziness.",
+        }
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [0.5] * len(pairs))
+            with patch.object(
+                engine,
+                "retrieve_ranked_context",
+                return_value={
+                    "results": [older_bp, newer_bp, unrelated_source],
+                    "latency_ms": 1.0,
+                },
+            ), patch.object(
+                engine,
+                "_answer_with_ollama",
+                return_value="No information available.",
+            ):
+                result = engine.answer_clinical_query(
+                    "What was the last BP?", "MRN48291"
+                )
+
+        self.assertEqual(
+            result["answer"],
+            "Latest BP: 148/88 mmHg "
+            "(VITAL SIGNS, 2026-12-02T08:00:00Z).",
+        )
+        self.assertNotIn("165/95", result["answer"])
+        self.assertNotIn("dizziness", result["answer"])
+
+    def test_verbose_answer_for_latest_bp_drops_other_vitals(self):
+        source = {
+            "section": "VITAL SIGNS",
+            "timestamp_utc": "2026-12-01T12:00:00Z",
+            "content": "BP 165/95, HR 135, SpO2 89%.",
+        }
+        verbose_answer = (
+            "BP 165/95, HR 135, and SpO2 89% "
+            "(VITAL SIGNS, 2026-12-01T12:00:00Z)."
+        )
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [0.5] * len(pairs))
+            with patch.object(
+                engine,
+                "retrieve_ranked_context",
+                return_value={"results": [source], "latency_ms": 1.0},
+            ), patch.object(
+                engine,
+                "_answer_with_ollama",
+                return_value=verbose_answer,
+            ):
+                result = engine.answer_clinical_query(
+                    "What is the latest BP?", "MRN48291"
+                )
+
+        self.assertEqual(
+            result["answer"],
+            "Latest BP: 165/95 mmHg (VITAL SIGNS, 2026-12-01T12:00:00Z).",
+        )
+        self.assertNotIn("HR", result["answer"])
+        self.assertNotIn("SpO2", result["answer"])
+
+    def test_no_information_for_latest_heart_rate_returns_only_heart_rate(self):
+        source = {
+            "section": "VITAL SIGNS",
+            "timestamp_utc": "2026-12-01T12:00:00Z",
+            "content": "BP 165/95, HR 135, SpO2 89%.",
+        }
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [0.5] * len(pairs))
+            with patch.object(
+                engine,
+                "retrieve_ranked_context",
+                return_value={"results": [source], "latency_ms": 1.0},
+            ), patch.object(
+                engine,
+                "_answer_with_ollama",
+                return_value="No information available.",
+            ):
+                result = engine.answer_clinical_query(
+                    "What is the latest heart rate?", "MRN48291"
+                )
+
+        self.assertEqual(
+            result["answer"],
+            "Latest Heart rate: 135 bpm "
+            "(VITAL SIGNS, 2026-12-01T12:00:00Z).",
+        )
+        self.assertNotIn("165/95", result["answer"])
+        self.assertNotIn("SpO2", result["answer"])
+
+    def test_unmatched_question_does_not_fall_back_to_unrelated_ranked_source(self):
+        source = {
+            "section": "VITAL SIGNS",
+            "timestamp_utc": "2026-12-01T12:00:00Z",
+            "content": "BP 165/95, HR 135.",
+        }
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [0.5] * len(pairs))
+            with patch.object(
+                engine,
+                "retrieve_ranked_context",
+                return_value={"results": [source], "latency_ms": 1.0},
+            ), patch.object(
+                engine,
+                "_answer_with_ollama",
+                return_value="No information available.",
+            ):
+                result = engine.answer_clinical_query(
+                    "Does this patient have allergies?", "MRN48291"
+                )
+
+        self.assertEqual(result["answer"], "No information available.")
+
+    def test_ollama_prompt_limits_answers_to_top_k_and_requires_exact_no_info(self):
+        source = {
+            "section": "VITAL SIGNS",
+            "timestamp_utc": "2026-12-01T12:00:00Z",
+            "content": "BP 165/95, HR 135.",
+        }
+        response = unittest.mock.Mock()
+        response.json.return_value = {
+            "message": {"content": "No information available."}
+        }
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [0.5] * len(pairs))
+            with patch(
+                "tier3_rag.temporal_rag_engine.requests.post",
+                return_value=response,
+            ) as post:
+                answer = engine._answer_with_ollama("allergy history", [source])
+
+        payload = post.call_args.kwargs["json"]
+        system_prompt = payload["messages"][0]["content"]
+        self.assertEqual(
+            payload["options"],
+            {"temperature": 0.0, "num_predict": 64},
+        )
+        self.assertIn("retrieved top-K records", system_prompt)
+        self.assertIn("do not use outside knowledge", system_prompt)
+        self.assertIn(
+            "VITAL SIGNS (2026-12-01T12:00:00Z): <answer>",
+            system_prompt,
+        )
+        self.assertIn("one concise sentence", system_prompt)
+        self.assertIn("Do not summarize the history", system_prompt)
+        self.assertIn("respond with exactly: No information available.", system_prompt)
+        self.assertIn(source["content"], payload["messages"][1]["content"])
+        self.assertEqual(answer, "No information available.")
+        self.assertTrue(engine._is_grounded_answer(answer, [source]))
+
+    def test_empty_retrieval_returns_exact_no_information_and_records_query(self):
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [])
+            result = engine.answer_clinical_query(
+                "allergy history", "MRN48291", top_k=2
+            )
+
+        self.assertEqual(result["query"], "allergy history")
+        self.assertEqual(result["answer"], "No information available.")
+        self.assertEqual(result["sources"], [])
+
+    def test_llm_failure_is_not_returned_as_an_extractive_answer(self):
+        source = {
+            "section": "VITAL SIGNS",
+            "timestamp_utc": "2026-12-01T12:00:00Z",
+            "content": "BP 165/95, HR 135.",
+        }
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [0.5] * len(pairs))
+            with patch.object(
+                engine,
+                "retrieve_ranked_context",
+                return_value={"results": [source], "latency_ms": 1.0},
+            ), patch.object(engine, "_answer_with_ollama", return_value=None):
+                with self.assertRaisesRegex(
+                    LocalAnswerModelUnavailableError,
+                    "local LLM",
+                ):
+                    engine.answer_clinical_query("allergy history", "MRN48291")
+
+    def test_ollama_is_retried_after_becoming_unavailable(self):
+        response = unittest.mock.Mock()
+        response.json.return_value = {
+            "message": {"content": "VITAL SIGNS (2026-12-01T12:00:00Z): BP 165/95."}
+        }
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [0.5] * len(pairs))
+            with patch(
+                "tier3_rag.temporal_rag_engine.requests.post",
+                side_effect=[
+                    requests.ConnectionError("Ollama offline"),
+                    response,
+                ],
+            ) as post:
+                unavailable = engine._answer_with_ollama(
+                    "latest vitals",
+                    [
+                        {
+                            "section": "VITAL SIGNS",
+                            "timestamp_utc": "2026-12-01T12:00:00Z",
+                            "content": "BP 165/95.",
+                        }
+                    ],
+                )
+                recovered = engine._answer_with_ollama(
+                    "latest vitals",
+                    [
+                        {
+                            "section": "VITAL SIGNS",
+                            "timestamp_utc": "2026-12-01T12:00:00Z",
+                            "content": "BP 165/95.",
+                        }
+                    ],
+                )
+
+        self.assertIsNone(unavailable)
+        self.assertEqual(
+            recovered,
+            "VITAL SIGNS (2026-12-01T12:00:00Z): BP 165/95.",
+        )
+        self.assertEqual(post.call_count, 2)
+
+    def test_missing_ollama_model_reports_pull_command(self):
+        response = unittest.mock.Mock()
+        response.status_code = 404
+        response.json.return_value = {
+            "error": "model 'qwen2.5:7b' not found"
+        }
+        response.raise_for_status.side_effect = requests.HTTPError("404 Not Found")
+
+        with tempfile.TemporaryDirectory() as store_dir:
+            engine = self._engine(store_dir, lambda pairs: [0.5] * len(pairs))
+            with patch(
+                "tier3_rag.temporal_rag_engine.requests.post",
+                return_value=response,
+            ):
+                with self.assertRaisesRegex(
+                    LocalAnswerModelUnavailableError,
+                    r"ollama pull qwen2\.5:7b",
+                ):
+                    engine._answer_with_ollama(
+                        "latest vitals",
+                        [
+                            {
+                                "section": "VITAL SIGNS",
+                                "timestamp_utc": "2026-12-01T12:00:00Z",
+                                "content": "BP 165/95.",
+                            }
+                        ],
+                    )
 
     def test_synthetic_dataset_has_forty_complete_pairs(self):
         qa_pairs, documents = generate_synthetic_clinical_qa_dataset(40)

@@ -21,6 +21,82 @@ _SA_MD_REQUEST = re.compile(
     r"what\s+condition\s+is\s+this|decide\s+(?:the\s+)?treatment)\b",
     re.IGNORECASE,
 )
+_NO_INFORMATION_ANSWER = "No information available."
+_HISTORY_QUERY_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "before", "but",
+    "by", "can", "did", "do", "does", "for", "from", "had", "has", "have",
+    "how", "in", "is", "it", "last", "latest", "me", "most", "my", "newest",
+    "of", "on", "or", "our", "patient", "patients", "please", "recent",
+    "show", "tell", "the", "their", "this", "to", "was", "were", "what",
+    "when", "where", "which", "who", "why", "with", "you",
+}
+_BP_QUERY = re.compile(r"\b(?:bp|blood pressure|systolic|diastolic)\b", re.IGNORECASE)
+_BP_PAIR = re.compile(r"(\d{2,3})\s*(?:/|over)\s*(\d{2,3})")
+_BP_VALUE = re.compile(
+    r"\b(?:bp|blood pressure)\s*(?:(?:is|was|[:=])\s*)?"
+    r"(\d{2,3})\s*(?:/|over)\s*(\d{2,3})",
+    re.IGNORECASE,
+)
+_LATEST_QUERY = re.compile(r"\b(?:last|latest|newest|most recent)\b", re.IGNORECASE)
+_OBSERVATION_QUERIES = (
+    (
+        re.compile(r"\b(?:heart rate|hr|pulse)\b", re.IGNORECASE),
+        re.compile(r"\b(?:heart rate|pulse)\b", re.IGNORECASE),
+        "Heart rate",
+        re.compile(
+            r"\b(?:heart rate|hr|pulse)\s*(?:(?:is|was|[:=])\s*)?"
+            r"(\d{1,3}(?:\.\d+)?)",
+            re.IGNORECASE,
+        ),
+        "bpm",
+    ),
+    (
+        re.compile(r"\b(?:spo2|oxygen saturation)\b", re.IGNORECASE),
+        re.compile(r"\b(?:spo2|oxygen saturation)\b", re.IGNORECASE),
+        "SpO2",
+        re.compile(
+            r"\b(?:spo2|oxygen saturation)\s*(?:(?:is|was|[:=])\s*)?"
+            r"(\d{1,3}(?:\.\d+)?)\s*(?:%|percent)?",
+            re.IGNORECASE,
+        ),
+        "%",
+    ),
+    (
+        re.compile(r"\b(?:respiratory rate|rr)\b", re.IGNORECASE),
+        re.compile(r"\b(?:respiratory rate|rr)\b", re.IGNORECASE),
+        "Respiratory rate",
+        re.compile(
+            r"\b(?:respiratory rate|rr)\s*(?:(?:is|was|[:=])\s*)?"
+            r"(\d{1,3}(?:\.\d+)?)",
+            re.IGNORECASE,
+        ),
+        "/min",
+    ),
+    (
+        re.compile(r"\b(?:temperature|temp)\b", re.IGNORECASE),
+        re.compile(r"\b(?:temperature|temp)\b", re.IGNORECASE),
+        "Temperature",
+        re.compile(
+            r"\b(?:temperature|temp)\s*(?:(?:is|was|[:=])\s*)?"
+            r"(\d{2,3}(?:\.\d+)?)\s*(?:°?\s*C|degrees Celsius)?",
+            re.IGNORECASE,
+        ),
+        "°C",
+    ),
+)
+_MEDICATION_QUERY = re.compile(
+    r"\b(?:medications?|meds|drugs?|prescriptions?|taking)\b",
+    re.IGNORECASE,
+)
+_ECG_QUERY = re.compile(r"\b(?:ecg|electrocardiogram)\b", re.IGNORECASE)
+
+
+def _normalize_history_term(token: str) -> str:
+    if token.endswith("ies"):
+        return token[:-3] + "y"
+    if token.endswith("s") and len(token) > 3:
+        return token[:-1]
+    return token
 
 
 class AgentShiftState(TypedDict, total=False):
@@ -175,9 +251,14 @@ class NursingShiftAgent:
         else:
             result = state.get("tool_result")
             grounded = self._grounded_response(state)
-            response_text = self._ollama_synthesize(
-                self._latest_user_text(state), result, grounded
-            ) or grounded
+            if isinstance(result, Mapping) and isinstance(
+                result.get("history"), Mapping
+            ):
+                response_text = grounded
+            else:
+                response_text = self._ollama_synthesize(
+                    self._latest_user_text(state), result, grounded
+                ) or grounded
         return {
             "response_text": response_text,
             "messages": [AIMessage(content=response_text)],
@@ -241,9 +322,10 @@ class NursingShiftAgent:
         if result is None:
             return None
         response = self._ollama_chat(
-            "Summarize only the supplied administrative records. Preserve the encounter IDs, "
-            "timestamps, and record details in the reference sentence when present. Do not "
-            "diagnose, prescribe, recommend treatment, or add facts.",
+            "Answer only the specific question using the supplied records. Use one concise "
+            "sentence of at most 20 words. Do not summarize the full history or include "
+            "unrelated facts or timestamps. Do not diagnose, prescribe, recommend treatment, "
+            "or add facts.",
             json.dumps(
                 {
                     "question": question,
@@ -256,6 +338,13 @@ class NursingShiftAgent:
         if not response or not response.strip():
             return None
         candidate = response.strip()
+        sentences = [
+            sentence.strip()
+            for sentence in re.split(r"(?<=[.!?])\s+", candidate)
+            if sentence.strip()
+        ]
+        if len(sentences) != 1 or len(candidate.split()) > 20:
+            return None
         history = result.get("history")
         if isinstance(history, Mapping):
             encounters = history.get("encounters", [])
@@ -323,7 +412,28 @@ class NursingShiftAgent:
             return "submit_flowsheet_entry"
         if any(term in normalized for term in ("interaction", "medication safety", "check medication", "drug interaction")):
             return "check_medication_interaction"
-        if any(term in normalized for term in ("history", "vital", "ecg", "encounter", "medication", "record", "what happened")):
+        if any(
+            term in normalized
+            for term in (
+                "history",
+                "vital",
+                "blood pressure",
+                "bp",
+                "heart rate",
+                "pulse",
+                "spo2",
+                "oxygen saturation",
+                "respiratory rate",
+                "temperature",
+                "ecg",
+                "electrocardiogram",
+                "encounter",
+                "medication",
+                "allerg",
+                "record",
+                "what happened",
+            )
+        ):
             return "lookup_patient_history"
         return ""
 
@@ -337,6 +447,222 @@ class NursingShiftAgent:
         return match.group(1).strip() if match else ""
 
     @staticmethod
+    def _history_answer(question: str, result: Mapping[str, Any]) -> str:
+        history = result.get("history", {})
+        if not isinstance(history, Mapping):
+            return _NO_INFORMATION_ANSWER
+        observations = history.get("observations", [])
+        if not isinstance(observations, list):
+            observations = []
+
+        vital_answers = []
+        if _BP_QUERY.search(question):
+            bp_candidates = []
+            split_readings: Dict[str, Dict[str, Any]] = {}
+            for observation in observations:
+                code = observation.get("code") or {}
+                code_text = " ".join(
+                    [str(code.get("text", ""))]
+                    + [
+                        str(item.get("display", ""))
+                        for item in code.get("coding", [])
+                    ]
+                ).casefold()
+                timestamp = str(
+                    observation.get("effectiveDateTime")
+                    or observation.get("date")
+                    or ""
+                )
+                value_string = observation.get("valueString")
+                direct_match = (
+                    _BP_PAIR.search(str(value_string))
+                    if re.search(r"\b(?:blood pressure|bp)\b", code_text)
+                    and value_string is not None
+                    else None
+                )
+                if direct_match:
+                    bp_candidates.append(
+                        (
+                            timestamp,
+                            direct_match.group(1),
+                            direct_match.group(2),
+                        )
+                    )
+                    continue
+                quantity = observation.get("valueQuantity") or {}
+                value = quantity.get("value")
+                if value is None:
+                    continue
+                if "systolic" in code_text:
+                    split_readings.setdefault(timestamp, {})["systolic"] = value
+                elif "diastolic" in code_text:
+                    split_readings.setdefault(timestamp, {})["diastolic"] = value
+            for timestamp, reading in split_readings.items():
+                if "systolic" in reading and "diastolic" in reading:
+                    bp_candidates.append(
+                        (
+                            timestamp,
+                            str(reading["systolic"]).removesuffix(".0"),
+                            str(reading["diastolic"]).removesuffix(".0"),
+                        )
+                    )
+            if not bp_candidates:
+                for source in result.get("rag_results") or []:
+                    match = _BP_VALUE.search(str(source.get("content", "")))
+                    if match:
+                        bp_candidates.append(
+                            (
+                                str(source.get("timestamp_utc", "")),
+                                match.group(1),
+                                match.group(2),
+                            )
+                        )
+            if bp_candidates:
+                timestamp, systolic, diastolic = max(
+                    bp_candidates,
+                    key=lambda item: item[0],
+                )
+                latest = "Latest " if _LATEST_QUERY.search(question) else ""
+                citation = f" ({timestamp})" if timestamp else ""
+                vital_answers.append(
+                    f"{latest}BP: {systolic}/{diastolic} mmHg{citation}."
+                )
+
+        for (
+            query_pattern,
+            code_pattern,
+            label,
+            content_pattern,
+            default_unit,
+        ) in _OBSERVATION_QUERIES:
+            if not query_pattern.search(question):
+                continue
+            candidates = []
+            for observation in observations:
+                code = observation.get("code") or {}
+                code_text = " ".join(
+                    [str(code.get("text", ""))]
+                    + [
+                        str(item.get("display", ""))
+                        for item in code.get("coding", [])
+                    ]
+                )
+                if not code_pattern.search(code_text):
+                    continue
+                quantity = observation.get("valueQuantity") or {}
+                value = quantity.get("value", observation.get("valueString"))
+                if value is None:
+                    continue
+                timestamp = str(
+                    observation.get("effectiveDateTime")
+                    or observation.get("date")
+                    or ""
+                )
+                candidates.append(
+                    (
+                        timestamp,
+                        value,
+                        quantity.get("unit", ""),
+                    )
+                )
+            if not candidates:
+                for source in result.get("rag_results") or []:
+                    match = content_pattern.search(
+                        str(source.get("content", ""))
+                    )
+                    if match:
+                        candidates.append(
+                            (
+                                str(source.get("timestamp_utc", "")),
+                                match.group(1),
+                                default_unit,
+                            )
+                        )
+            if not candidates:
+                continue
+            timestamp, value, unit = max(candidates, key=lambda item: item[0])
+            latest = "Latest " if _LATEST_QUERY.search(question) else ""
+            detail = f" {unit}" if unit else ""
+            citation = f" ({timestamp})" if timestamp else ""
+            vital_answers.append(
+                f"{latest}{label}: {value}{detail}{citation}."
+            )
+        if vital_answers:
+            return " ".join(vital_answers)
+
+        if _MEDICATION_QUERY.search(question):
+            medications = history.get("active_medications", [])
+            if not medications:
+                medications = [
+                    item
+                    for item in history.get("medications", [])
+                    if item.get("status") == "active"
+                ]
+            names = [
+                str(item.get("medicationCodeableConcept", {}).get("text", "")).strip()
+                for item in medications
+            ]
+            names = [name for name in names if name]
+            if names:
+                return "Current medications: " + "; ".join(names[:3]) + "."
+
+        if _ECG_QUERY.search(question):
+            reports = history.get("diagnostic_reports", [])
+            if reports:
+                report = max(
+                    reports,
+                    key=lambda item: str(
+                        item.get("effectiveDateTime") or item.get("date") or ""
+                    ),
+                )
+                detail = str(
+                    report.get("conclusion")
+                    or report.get("code", {}).get("text")
+                    or ""
+                ).strip()
+                if detail:
+                    timestamp = str(
+                        report.get("effectiveDateTime") or report.get("date") or ""
+                    )
+                    citation = f" ({timestamp})" if timestamp else ""
+                    return f"Latest ECG: {detail}{citation}."
+
+        if re.search(r"\ballerg(?:y|ies)\b", question, re.IGNORECASE):
+            allergies = history.get("allergies", [])
+            if allergies:
+                return "Documented allergies: " + "; ".join(
+                    str(item) for item in allergies[:3]
+                ) + "."
+
+        query_terms = {
+            _normalize_history_term(token)
+            for token in re.findall(r"[a-z0-9]+", question.casefold())
+            if _normalize_history_term(token) not in _HISTORY_QUERY_STOP_WORDS
+        }
+        best_match = None
+        for source_rank, source in enumerate(result.get("rag_results") or []):
+            content = str(source.get("content", "")).strip()
+            section = str(source.get("section", ""))
+            timestamp = str(source.get("timestamp_utc", ""))
+            for sentence in re.split(r"(?<=[.!?])\s+", content):
+                terms = set(re.findall(r"[a-z0-9]+", f"{section} {sentence}".casefold()))
+                normalized_terms = {
+                    _normalize_history_term(token) for token in terms
+                }
+                overlap = len(query_terms & normalized_terms)
+                if overlap and (
+                    best_match is None
+                    or overlap > best_match[0]
+                    or (overlap == best_match[0] and source_rank < best_match[1])
+                ):
+                    best_match = (overlap, source_rank, section, timestamp, sentence)
+        if best_match is None:
+            return _NO_INFORMATION_ANSWER
+        _, _, section, timestamp, sentence = best_match
+        citation = f"{section} ({timestamp}): " if section and timestamp else ""
+        return f"{citation}{sentence}"
+
+    @staticmethod
     def _grounded_response(state: Mapping[str, Any]) -> str:
         result = state.get("tool_result")
         if result is None:
@@ -347,30 +673,11 @@ class NursingShiftAgent:
                 signal_text = "; ".join(item["message"] for item in signals)
                 return f"Formulary interaction signal: {signal_text} {result['disclaimer']}"
             return f"No configured interaction signal was found in the available records. {result['disclaimer']}"
-        history = result.get("history", {})
-        encounters = [item.get("id") for item in history.get("encounters", [])]
-        if encounters:
-            encounter_times = [
-                f"{item.get('id')} @ {item.get('period', {}).get('start', 'time unavailable')}"
-                for item in history.get("encounters", [])
-            ]
-            record_times = [
-                item.get("effectiveDateTime") or item.get("date")
-                for group in (
-                    history.get("observations", []),
-                    history.get("diagnostic_reports", []),
-                    history.get("medications", []),
-                )
-                for item in group
-                if item.get("effectiveDateTime") or item.get("date") or item.get("authoredOn") or item.get("authoredOn")
-            ]
-            return (
-                f"Retrieved patient-scoped records for encounter(s): {', '.join(encounters)}. "
-                f"Encounter timestamps: {', '.join(encounter_times)}. "
-                f"Record timestamps: {', '.join(str(value) for value in record_times) or 'not recorded'}. "
-                f"Observed record counts: {len(history.get('observations', []))} observations, "
-                f"{len(history.get('diagnostic_reports', []))} diagnostic reports, "
-                f"{len(history.get('medications', []))} medication requests."
+        history = result.get("history")
+        if isinstance(history, Mapping):
+            return NursingShiftAgent._history_answer(
+                NursingShiftAgent._latest_user_text(state),
+                result,
             )
         if "document_reference" in result:
             return (

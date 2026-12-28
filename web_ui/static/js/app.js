@@ -1199,6 +1199,12 @@ async function handleEndSession() {
 
 /* ==================== TIER 5 AUDIT & TAMPER INSPECTOR ==================== */
 
+const PAYLOAD_AUDIT_ACTIONS = new Set(["DART_NOTE_APPROVED", "HITL_DART_SAVED"]);
+
+function isPayloadAuditRecord(record) {
+  return PAYLOAD_AUDIT_ACTIONS.has(record.action_type);
+}
+
 async function refreshAuditLedger() {
   try {
     const data = await anaApi.getAuditLedger();
@@ -1209,18 +1215,17 @@ async function refreshAuditLedger() {
     const records = Array.isArray(data.records) ? [...data.records].reverse() : [];
     const listEl = el("auditLedgerRows");
     listEl.innerHTML = "";
+    const payloadRecords = records.filter(isPayloadAuditRecord);
 
-    // Select active saved tx_id or newest HITL_DART_SAVED record
-    if (!appState.activeAuditTxId) {
-      const savedRec = records.find((r) => r.action_type === "HITL_DART_SAVED") || records[0];
-      if (savedRec) {
-        appState.activeAuditTxId = savedRec.tx_id;
-        appState.activeAuditHash = savedRec.payload_sha256;
-        appState.activeAuditBlock = savedRec.block_index;
-      }
+    if (!payloadRecords.some((record) => record.tx_id === appState.activeAuditTxId)) {
+      const savedRec = payloadRecords[0];
+      appState.activeAuditTxId = savedRec?.tx_id || null;
+      appState.activeAuditHash = savedRec?.payload_sha256 || null;
+      appState.activeAuditBlock = savedRec?.block_index ?? null;
     }
 
-    el("auditTargetTxId").textContent = appState.activeAuditTxId || "None selected";
+    el("auditTargetTxId").textContent =
+      appState.activeAuditTxId || "No approved DART record";
     el("auditTargetHash").textContent = appState.activeAuditHash || "--";
     el("auditTargetBlock").textContent =
       appState.activeAuditBlock !== null && appState.activeAuditBlock !== undefined
@@ -1232,10 +1237,18 @@ async function refreshAuditLedger() {
       return;
     }
 
-    for (const rec of records.slice(0, 20)) {
+    for (const rec of records) {
       const row = document.createElement("div");
+      const payloadBacked = isPayloadAuditRecord(rec);
       row.className = "ledger-row";
-      row.style.cursor = "pointer";
+      if (rec.tx_id === appState.activeAuditTxId) {
+        row.classList.add("is-selected");
+      }
+      row.style.cursor = payloadBacked ? "pointer" : "not-allowed";
+      row.style.opacity = payloadBacked ? "1" : "0.62";
+      row.title = payloadBacked
+        ? "Select this saved DART record for integrity checks."
+        : "Hash-only audit event; no encrypted DART payload is stored.";
       const shortHash = rec.payload_sha256 ? `${rec.payload_sha256.slice(0, 14)}…` : "--";
       const token = rec.patient_id || "--";
       row.innerHTML = `
@@ -1250,9 +1263,20 @@ async function refreshAuditLedger() {
         </div>
       `;
       row.addEventListener("click", () => {
+        if (!payloadBacked) {
+          showToast(
+            "This hash-only event has no saved DART payload. Select a saved DART record.",
+            "info"
+          );
+          return;
+        }
         appState.activeAuditTxId = rec.tx_id;
         appState.activeAuditHash = rec.payload_sha256;
         appState.activeAuditBlock = rec.block_index;
+        listEl.querySelectorAll(".ledger-row.is-selected").forEach((selectedRow) => {
+          selectedRow.classList.remove("is-selected");
+        });
+        row.classList.add("is-selected");
         el("auditTargetTxId").textContent = rec.tx_id || "None";
         el("auditTargetHash").textContent = rec.payload_sha256 || "--";
         el("auditTargetBlock").textContent = `Block #${rec.block_index ?? "--"}`;
@@ -1267,7 +1291,7 @@ async function refreshAuditLedger() {
 
 async function handleVerifyIntegrity() {
   if (!appState.activeAuditTxId) {
-    showToast("Save a session or select a ledger transaction first.", "error");
+    showToast("Save or select an approved DART record first.", "error");
     return;
   }
   const box = el("auditVerifyResultBox");
@@ -1296,22 +1320,30 @@ async function handleVerifyIntegrity() {
 
 async function handleSimulateTamper() {
   if (!appState.activeAuditTxId) {
-    showToast("Save a session or select a ledger transaction first.", "error");
+    showToast("Save or select an approved DART record first.", "error");
     return;
   }
   const box = el("auditVerifyResultBox");
   try {
     const res = await anaApi.simulateTamper({ txId: appState.activeAuditTxId });
     box.classList.remove("hidden");
-    box.className = "alert-box alert-red";
-    box.innerHTML = `
-      <strong>⚠ ${escapeHtml(res.alert_code || "HASH_MISMATCH_SECURITY_ALERT")}</strong><br/>
-      Difference detected between immutable chain hash and tampered off-chain payload.<br/>
-      <span class="mono" style="font-size: 11px;">
-        On-Chain: ${escapeHtml(res.on_chain_sha256 || "--")}<br/>
-        Tampered: ${escapeHtml(res.recomputed_sha256 || "--")}
-      </span>
-    `;
+    if (res.alert_triggered) {
+      box.className = "alert-box alert-red";
+      box.innerHTML = `
+        <strong>⚠ EXPECTED: SIMULATED CHANGE REJECTED</strong><br/>
+        Only a temporary copy was changed; the saved payload was not modified.<br/>
+        <span class="mono" style="font-size: 11px;">
+          On-Chain: ${escapeHtml(res.on_chain_sha256 || "--")}<br/>
+          Changed copy: ${escapeHtml(res.recomputed_sha256 || "--")}
+        </span>
+      `;
+    } else {
+      box.className = "alert-box alert-green";
+      box.innerHTML = `
+        <strong>NO TAMPER DETECTED</strong><br/>
+        The payload still matches its anchored hash.
+      `;
+    }
   } catch (err) {
     box.className = "alert-box alert-red";
     box.textContent = err.detail || err.message || "Tamper simulation failed.";

@@ -28,14 +28,97 @@ DEFAULT_CROSS_ENCODER = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 RRF_K = 60
 TIME_DECAY_HALF_LIFE_HOURS = 12.0
 _ANSWER_STOP_WORDS = {
-    "a", "an", "and", "are", "as", "at", "based", "be", "by", "for",
-    "from", "has", "in", "is", "it", "of", "on", "or", "patient",
-    "record", "records", "reported", "shows", "the", "this", "to", "was",
-    "were", "with",
+    "a", "an", "and", "are", "as", "at", "based", "be", "by", "does",
+    "for", "from", "has", "have", "in", "is", "it", "latest", "last",
+    "most", "newest", "of", "on", "or", "patient", "patients", "record",
+    "records", "recent", "reported", "shows", "the", "this", "to", "was",
+    "were", "what", "when", "where", "which", "who", "with",
 }
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
+_NO_INFORMATION_ANSWER = "No information available."
+_BLOOD_PRESSURE_QUERY = re.compile(
+    r"\b(?:bp|blood pressure|systolic|diastolic)\b",
+    re.IGNORECASE,
+)
+_BLOOD_PRESSURE_VALUE = re.compile(
+    r"\b(?:bp|blood pressure)\s*(?:(?:is|was|[:=])\s*)?"
+    r"(\d{2,3})\s*(?:/|over)\s*(\d{2,3})\b",
+    re.IGNORECASE,
+)
+_LATEST_VALUE_QUERY = re.compile(
+    r"\b(?:last|latest|newest|most recent)\b",
+    re.IGNORECASE,
+)
+_VITAL_QUERY_PATTERNS = {
+    "bp": _BLOOD_PRESSURE_QUERY,
+    "heart_rate": re.compile(r"\b(?:heart rate|hr|pulse)\b", re.IGNORECASE),
+    "spo2": re.compile(
+        r"\b(?:spo2|oxygen saturation)\b",
+        re.IGNORECASE,
+    ),
+    "respiratory_rate": re.compile(
+        r"\b(?:respiratory rate|rr)\b",
+        re.IGNORECASE,
+    ),
+    "temperature": re.compile(
+        r"\b(?:temperature|temp)\b",
+        re.IGNORECASE,
+    ),
+}
+_ANSWER_TOPIC_PATTERNS = {
+    **_VITAL_QUERY_PATTERNS,
+    "medication": re.compile(
+        r"\b(?:medications?|meds|drugs?|prescriptions?)\b",
+        re.IGNORECASE,
+    ),
+    "allergy": re.compile(r"\ballerg(?:y|ies)\b", re.IGNORECASE),
+    "pain": re.compile(r"\bpain\b", re.IGNORECASE),
+    "ecg": re.compile(r"\b(?:ecg|electrocardiogram)\b", re.IGNORECASE),
+}
+_VITAL_VALUE_PATTERNS = {
+    "heart_rate": (
+        re.compile(
+            r"\b(?:heart rate|hr|pulse)\s*(?:(?:is|was|[:=])\s*)?"
+            r"(\d{1,3}(?:\.\d+)?)\s*(?:bpm|beats per minute)?",
+            re.IGNORECASE,
+        ),
+        "Heart rate",
+        "bpm",
+    ),
+    "spo2": (
+        re.compile(
+            r"\b(?:spo2|oxygen saturation)\s*(?:(?:is|was|[:=])\s*)?"
+            r"(\d{1,3}(?:\.\d+)?)\s*(?:%|percent)?",
+            re.IGNORECASE,
+        ),
+        "SpO2",
+        "%",
+    ),
+    "respiratory_rate": (
+        re.compile(
+            r"\b(?:respiratory rate|rr)\s*(?:(?:is|was|[:=])\s*)?"
+            r"(\d{1,3}(?:\.\d+)?)\s*(?:/min|breaths per minute)?",
+            re.IGNORECASE,
+        ),
+        "Respiratory rate",
+        "/min",
+    ),
+    "temperature": (
+        re.compile(
+            r"\b(?:temperature|temp)\s*(?:(?:is|was|[:=])\s*)?"
+            r"(\d{2,3}(?:\.\d+)?)\s*(?:°?\s*C|degrees Celsius)?",
+            re.IGNORECASE,
+        ),
+        "Temperature",
+        "°C",
+    ),
+}
 _CROSS_ENCODER_CACHE: Dict[tuple[str, str], CrossEncoder] = {}
 _CROSS_ENCODER_CACHE_LOCK = threading.Lock()
+
+
+class LocalAnswerModelUnavailableError(RuntimeError):
+    """Raised when the configured local answer model cannot answer a query."""
 
 
 def calculate_decay_weight(age_hours: float) -> float:
@@ -76,6 +159,14 @@ def _sigmoid(logit: float) -> float:
     return exp_logit / (1.0 + exp_logit)
 
 
+def _normalize_answer_term(token: str) -> str:
+    if token.endswith("ies"):
+        return token[:-3] + "y"
+    if token.endswith("s") and len(token) > 3:
+        return token[:-1]
+    return token
+
+
 def get_cached_cross_encoder(
     model_name: str = DEFAULT_CROSS_ENCODER,
     device: str = "cpu",
@@ -106,7 +197,7 @@ class TemporalHybridRAGEngine:
         cross_encoder_fn: Optional[
             Callable[[List[List[str]]], Sequence[float]]
         ] = None,
-        ollama_timeout: tuple[float, float] = (0.25, 0.75),
+        ollama_timeout: tuple[float, float] = (1.0, 30.0),
     ) -> None:
         self.model_name = model_name
         self.cross_encoder_model_name = cross_encoder_model_name
@@ -119,7 +210,6 @@ class TemporalHybridRAGEngine:
         self.chunker = SemanticSectionChunker()
         self.cross_encoder_fn = cross_encoder_fn
         self.ollama_timeout = ollama_timeout
-        self._ollama_available: Optional[bool] = None
 
     def _score_pairs(self, pairs: List[List[str]]) -> List[float]:
         if self.cross_encoder_fn is not None:
@@ -250,20 +340,14 @@ class TemporalHybridRAGEngine:
         }
 
     @staticmethod
-    def _extractive_answer(results: List[Dict[str, Any]]) -> str:
-        return " ".join(
-            f"From {source['section']} ({source['timestamp_utc']}): "
-            f"{source['content']}"
-            for source in results[:2]
-        )
-
-    @staticmethod
     def _is_grounded_answer(
         answer: str,
         sources: List[Dict[str, Any]],
     ) -> bool:
         if not answer.strip():
             return False
+        if answer.strip().casefold() == _NO_INFORMATION_ANSWER.casefold():
+            return True
         supported_tokens = set(
             clinical_tokenize(
                 " ".join(
@@ -300,17 +384,127 @@ class TemporalHybridRAGEngine:
                 return False
         return bool(sentences)
 
+    @staticmethod
+    def _is_concise_and_question_scoped(query: str, answer: str) -> bool:
+        sentences = [
+            sentence.strip()
+            for sentence in re.split(r"(?<=[.!?])\s+", answer.strip())
+            if sentence.strip()
+        ]
+        if len(sentences) != 1 or len(answer.split()) > 20:
+            return False
+
+        requested_topics = {
+            topic
+            for topic, pattern in _ANSWER_TOPIC_PATTERNS.items()
+            if pattern.search(query)
+        }
+        answered_topics = {
+            topic
+            for topic, pattern in _ANSWER_TOPIC_PATTERNS.items()
+            if pattern.search(answer)
+        }
+        if re.search(r"\bvitals?\b", query, re.IGNORECASE):
+            requested_topics.update(_VITAL_QUERY_PATTERNS)
+        return not answered_topics or answered_topics.issubset(requested_topics)
+
+    @staticmethod
+    def _format_ranked_evidence(
+        query: str,
+        sources: List[Dict[str, Any]],
+    ) -> str:
+        requested_vitals = [
+            vital
+            for vital, pattern in _VITAL_QUERY_PATTERNS.items()
+            if pattern.search(query)
+        ]
+        if len(requested_vitals) == 1:
+            vital = requested_vitals[0]
+            candidates = []
+            for source in sources:
+                if vital == "bp":
+                    match = _BLOOD_PRESSURE_VALUE.search(source["content"])
+                else:
+                    match = _VITAL_VALUE_PATTERNS[vital][0].search(
+                        source["content"]
+                    )
+                if match:
+                    candidates.append(
+                        (
+                            _parse_utc_timestamp(source["timestamp_utc"]),
+                            source,
+                            match,
+                        )
+                    )
+            if candidates:
+                if _LATEST_VALUE_QUERY.search(query):
+                    _, source, match = max(candidates, key=lambda item: item[0])
+                else:
+                    _, source, match = candidates[0]
+                if vital == "bp":
+                    label, value = "BP", f"{match.group(1)}/{match.group(2)} mmHg"
+                else:
+                    label, unit = _VITAL_VALUE_PATTERNS[vital][1:]
+                    value = f"{match.group(1)} {unit}"
+                latest = "Latest " if _LATEST_VALUE_QUERY.search(query) else ""
+                return (
+                    f"{latest}{label}: {value} "
+                    f"({source['section']}, {source['timestamp_utc']})."
+                )
+            return _NO_INFORMATION_ANSWER
+
+        query_terms = {
+            _normalize_answer_term(token)
+            for token in clinical_tokenize(query)
+            if _normalize_answer_term(token) not in _ANSWER_STOP_WORDS
+        }
+        if {"heart", "rate"}.issubset(query_terms):
+            query_terms.add("hr")
+        if "oxygen" in query_terms:
+            query_terms.add("spo2")
+        if {"respiratory", "rate"}.issubset(query_terms):
+            query_terms.add("rr")
+        if "temperature" in query_terms:
+            query_terms.add("temp")
+        best_match = None
+        for source_rank, source in enumerate(sources):
+            for sentence in re.split(
+                r"(?<=[.!?])\s+",
+                source["content"].strip(),
+            ):
+                sentence_terms = {
+                    _normalize_answer_term(token)
+                    for token in clinical_tokenize(
+                        f"{source['section']} {sentence}"
+                    )
+                }
+                overlap = len(query_terms & sentence_terms)
+                if overlap and (
+                    best_match is None
+                    or overlap > best_match[0]
+                    or (overlap == best_match[0] and source_rank < best_match[1])
+                ):
+                    best_match = (overlap, source_rank, source, sentence)
+        if best_match is None:
+            return _NO_INFORMATION_ANSWER
+        _, _, source, sentence = best_match
+        return (
+            f"{source['section']} ({source['timestamp_utc']}): "
+            f"{sentence}"
+        )
+
     def _answer_with_ollama(
         self,
         query: str,
         results: List[Dict[str, Any]],
     ) -> Optional[str]:
-        if self._ollama_available is False:
-            return None
         context = "\n".join(
             f"[{source['section']} | {source['timestamp_utc']}] "
             f"{source['content']}"
             for source in results
+        )
+        citation_example = (
+            f"{results[0]['section']} ({results[0]['timestamp_utc']})"
         )
         try:
             response = requests.post(
@@ -318,25 +512,56 @@ class TemporalHybridRAGEngine:
                 json={
                     "model": os.getenv("ANA_OLLAMA_MODEL", "qwen2.5:7b"),
                     "stream": False,
-                    "options": {"temperature": 0.0},
+                    "options": {"temperature": 0.0, "num_predict": 64},
                     "messages": [
                         {
                             "role": "system",
                             "content": (
                                 "Answer the clinical history question using only the "
-                                "provided records. Do not infer or add advice. Cite the "
-                                "source section and timestamp for each statement. If the "
-                                "records do not answer the question, say so plainly."
+                                "retrieved top-K records provided below. Treat those "
+                                "records as the complete evidence set: do not use outside "
+                                "knowledge, infer missing facts, or add advice. Answer "
+                                "only the specific fact asked for in one concise sentence "
+                                "of at most 20 words. Do not summarize the history, list "
+                                "other findings, or repeat multiple timestamps. For a "
+                                "last/latest question, use the newest source containing "
+                                "the requested fact. Start with one source citation in "
+                                "the format "
+                                f"`{citation_example}: <answer>`. Do not output the "
+                                "placeholder text. Do not classify vital signs as "
+                                "high or low unless the source explicitly states that. "
+                                "If the records contain no information that answers the "
+                                "question, respond with exactly: "
+                                f"{_NO_INFORMATION_ANSWER}"
                             ),
                         },
                         {
                             "role": "user",
-                            "content": f"Question: {query}\nRecords:\n{context}",
+                            "content": (
+                                f"Question: {query}\n"
+                                f"Retrieved top-K records:\n{context}"
+                            ),
                         },
                     ],
                 },
                 timeout=self.ollama_timeout,
             )
+            if response.status_code == 404:
+                error_payload = response.json()
+                ollama_error = (
+                    error_payload.get("error")
+                    if isinstance(error_payload, dict)
+                    else None
+                )
+                if (
+                    isinstance(ollama_error, str)
+                    and "not found" in ollama_error.casefold()
+                ):
+                    model_name = os.getenv("ANA_OLLAMA_MODEL", "qwen2.5:7b")
+                    raise LocalAnswerModelUnavailableError(
+                        f"Ollama model {model_name!r} is not downloaded. "
+                        f"Run `ollama pull {model_name}`."
+                    )
             response.raise_for_status()
             payload = response.json()
             if payload.get("error"):
@@ -351,13 +576,11 @@ class TemporalHybridRAGEngine:
             TypeError,
             ValueError,
         ) as error:
-            self._ollama_available = False
             logger.info(
-                "Local Ollama answer unavailable (%s); using grounded extractive context.",
+                "Local Ollama answer unavailable (%s); RAG is failing closed.",
                 type(error).__name__,
             )
             return None
-        self._ollama_available = True
         return answer
 
     def answer_clinical_query(
@@ -376,11 +599,22 @@ class TemporalHybridRAGEngine:
         )
         sources = retrieval["results"]
         if not sources:
-            answer = "No historical clinical records found for this patient."
+            answer = _NO_INFORMATION_ANSWER
         else:
             answer = self._answer_with_ollama(query, sources)
-            if answer is None or not self._is_grounded_answer(answer, sources):
-                answer = self._extractive_answer(sources)
+            if answer is None:
+                model_name = os.getenv("ANA_OLLAMA_MODEL", "qwen2.5:7b")
+                raise LocalAnswerModelUnavailableError(
+                    "The local LLM could not generate an answer. Start Ollama "
+                    "at localhost:11434 and ensure the configured model "
+                    f"{model_name!r} is available."
+                )
+            elif (
+                answer.strip().casefold() == _NO_INFORMATION_ANSWER.casefold()
+                or not self._is_grounded_answer(answer, sources)
+                or not self._is_concise_and_question_scoped(query, answer)
+            ):
+                answer = self._format_ranked_evidence(query, sources)
         return {
             "patient_id": patient_id,
             "query": query,

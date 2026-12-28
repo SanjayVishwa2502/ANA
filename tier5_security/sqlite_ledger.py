@@ -16,7 +16,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Generator, Optional
+from typing import Any, Generator, Mapping, Optional
 
 _ZERO_HASH = "0" * 64
 _VALID_SCOPES = {"READ", "WRITE", "READ_WRITE"}
@@ -79,7 +79,9 @@ class SQLiteAppendOnlyLedger:
                     timestamp_utc TEXT NOT NULL,
                     payload_sha256 TEXT NOT NULL,
                     prev_block_hash TEXT NOT NULL,
-                    block_hash TEXT NOT NULL
+                    block_hash TEXT NOT NULL,
+                    hash_version INTEGER NOT NULL DEFAULT 1,
+                    extra_metadata_json TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE TABLE IF NOT EXISTS rbac_permissions (
                     actor_id TEXT NOT NULL,
@@ -102,6 +104,20 @@ class SQLiteAppendOnlyLedger:
                 END;
                 """
             )
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(ledger_blocks)")
+            }
+            if "hash_version" not in columns:
+                connection.execute(
+                    "ALTER TABLE ledger_blocks ADD COLUMN "
+                    "hash_version INTEGER NOT NULL DEFAULT 1"
+                )
+            if "extra_metadata_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE ledger_blocks ADD COLUMN "
+                    "extra_metadata_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
@@ -131,11 +147,54 @@ class SQLiteAppendOnlyLedger:
         timestamp_utc: str,
         payload_sha256: str,
         prev_block_hash: str,
+        encounter_id: Optional[str] = None,
+        hash_version: int = 1,
+        extra_metadata_json: str = "{}",
     ) -> str:
-        material = (
-            f"{block_index}|{tx_id}|{actor_id}|{patient_id}|{action_type}|"
-            f"{timestamp_utc}|{payload_sha256}|{prev_block_hash}"
-        )
+        if hash_version == 1:
+            material = (
+                f"{block_index}|{tx_id}|{actor_id}|{patient_id}|{action_type}|"
+                f"{timestamp_utc}|{payload_sha256}|{prev_block_hash}"
+            )
+        elif hash_version == 2:
+            material = json.dumps(
+                {
+                    "block_index": block_index,
+                    "tx_id": tx_id,
+                    "actor_id": actor_id,
+                    "patient_id": patient_id,
+                    "encounter_id": encounter_id or "",
+                    "action_type": action_type,
+                    "timestamp_utc": timestamp_utc,
+                    "payload_sha256": payload_sha256,
+                    "prev_block_hash": prev_block_hash,
+                    "hash_version": hash_version,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        elif hash_version == 3:
+            material = json.dumps(
+                {
+                    "block_index": block_index,
+                    "tx_id": tx_id,
+                    "actor_id": actor_id,
+                    "patient_id": patient_id,
+                    "encounter_id": encounter_id or "",
+                    "action_type": action_type,
+                    "timestamp_utc": timestamp_utc,
+                    "payload_sha256": payload_sha256,
+                    "prev_block_hash": prev_block_hash,
+                    "hash_version": hash_version,
+                    "extra_metadata_json": extra_metadata_json,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        else:
+            raise ValueError(f"Unsupported ledger hash version: {hash_version}")
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -153,14 +212,24 @@ class SQLiteAppendOnlyLedger:
         expected_index = 1
         rows = connection.execute(
             "SELECT block_index, tx_id, actor_id, patient_id, encounter_id, "
-            "action_type, timestamp_utc, payload_sha256, prev_block_hash, block_hash "
+            "action_type, timestamp_utc, payload_sha256, prev_block_hash, block_hash, "
+            "hash_version, extra_metadata_json "
             "FROM ledger_blocks ORDER BY block_index"
         )
         for row in rows:
             block_index = int(row["block_index"])
+            hash_version = row["hash_version"]
+            if hash_version == 3:
+                try:
+                    metadata = json.loads(row["extra_metadata_json"])
+                except (TypeError, json.JSONDecodeError):
+                    return False
+                if not isinstance(metadata, dict):
+                    return False
             if (
                 block_index != expected_index
                 or row["prev_block_hash"] != previous_hash
+                or hash_version not in {1, 2, 3}
                 or row["block_hash"]
                 != self._hash_block(
                     block_index,
@@ -171,6 +240,9 @@ class SQLiteAppendOnlyLedger:
                     row["timestamp_utc"],
                     row["payload_sha256"],
                     row["prev_block_hash"],
+                    row["encounter_id"],
+                    hash_version,
+                    row["extra_metadata_json"],
                 )
             ):
                 return False
@@ -188,6 +260,7 @@ class SQLiteAppendOnlyLedger:
         encounter_id: Optional[str],
         tx_id: Optional[str],
         timestamp_utc: Optional[str] = None,
+        extra_metadata: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         for field_value, field_name in (
             (actor_id, "actor_id"),
@@ -212,6 +285,13 @@ class SQLiteAppendOnlyLedger:
         if parsed_timestamp.tzinfo is None:
             raise ValueError("timestamp_utc must include a timezone.")
         timestamp = parsed_timestamp.astimezone(timezone.utc).isoformat()
+        metadata = dict(extra_metadata or {})
+        permitted_metadata = {"scope", "expiry_utc", "required_scope"}
+        if set(metadata) - permitted_metadata:
+            raise ValueError("Unsupported ledger metadata field.")
+        metadata_json = json.dumps(
+            metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
         if len(payload_sha256) != 64:
             raise ValueError("payload_sha256 must be a 64-character SHA-256 digest.")
         try:
@@ -234,12 +314,16 @@ class SQLiteAppendOnlyLedger:
             timestamp,
             payload_sha256.lower(),
             previous_hash,
+            normalized_encounter,
+            3,
+            metadata_json,
         )
         connection.execute(
             "INSERT INTO ledger_blocks "
             "(block_index, tx_id, actor_id, patient_id, encounter_id, action_type, "
-            "timestamp_utc, payload_sha256, prev_block_hash, block_hash) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "timestamp_utc, payload_sha256, prev_block_hash, block_hash, hash_version, "
+            "extra_metadata_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 block_index,
                 transaction_id,
@@ -251,6 +335,8 @@ class SQLiteAppendOnlyLedger:
                 payload_sha256.lower(),
                 previous_hash,
                 block_hash,
+                3,
+                metadata_json,
             ),
         )
         return {
@@ -264,6 +350,8 @@ class SQLiteAppendOnlyLedger:
             "payload_sha256": payload_sha256.lower(),
             "prev_block_hash": previous_hash,
             "block_hash": block_hash,
+            "hash_version": 3,
+            "extra_metadata_json": metadata_json,
         }
 
     def import_legacy_records(self, records: list[dict[str, Any]]) -> None:
@@ -277,6 +365,18 @@ class SQLiteAppendOnlyLedger:
                     "SELECT 1 FROM ledger_blocks LIMIT 1"
                 ).fetchone():
                     raise RuntimeError("Legacy records can only be imported into an empty ledger.")
+                fields = {
+                    "tx_id",
+                    "actor_id",
+                    "patient_id",
+                    "encounter_id",
+                    "action_type",
+                    "timestamp_utc",
+                    "payload_sha256",
+                    "prev_block_hash",
+                    "block_index",
+                    "block_hash",
+                }
                 for record in records:
                     self._insert_event(
                         connection,
@@ -287,6 +387,11 @@ class SQLiteAppendOnlyLedger:
                         record.get("encounter_id"),
                         record["tx_id"],
                         record["timestamp_utc"],
+                        {
+                            key: value
+                            for key, value in record.items()
+                            if key not in fields
+                        },
                     )
 
     def logEvent(
@@ -297,6 +402,8 @@ class SQLiteAppendOnlyLedger:
         offchain_payload: Any,
         encounter_id: Optional[str] = None,
         tx_id: Optional[str] = None,
+        timestamp_utc: Optional[str] = None,
+        extra_metadata: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         payload_sha256 = self.compute_canonical_sha256(offchain_payload)
         with self._lock:
@@ -310,6 +417,8 @@ class SQLiteAppendOnlyLedger:
                     payload_sha256,
                     encounter_id,
                     tx_id,
+                    timestamp_utc,
+                    extra_metadata,
                 )
 
     def verifyEvent(self, tx_id: str, current_offchain_payload: Any) -> dict[str, Any]:

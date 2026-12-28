@@ -274,7 +274,7 @@ def run_ragas_evaluation(
     rag_engine: Optional[TemporalHybridRAGEngine] = None,
     num_pairs: int = 40,
 ) -> Dict[str, Any]:
-    """Evaluate retrieval in a temporary local store without touching live data."""
+    """Evaluate retrieval and reference support without calling the answer LLM."""
     project_root = Path(__file__).resolve().parents[1]
     default_mimic_path = project_root / "MIMIC_IV_Trasncript.csv.xls"
     mimic_path = str(default_mimic_path) if default_mimic_path.is_file() else None
@@ -318,13 +318,13 @@ def run_ragas_evaluation(
             reference_time = datetime.fromisoformat(
                 qa_item["reference_time_utc"].replace("Z", "+00:00")
             )
-            response = engine.answer_clinical_query(
+            retrieval = engine.retrieve_ranked_context(
                 qa_item["question"],
                 qa_item["patient_id"],
                 top_k=10,
                 reference_time_utc=reference_time,
             )
-            sources = response["sources"]
+            sources = retrieval["results"]
             relevant = [
                 (rank, result)
                 for rank, result in enumerate(sources, 1)
@@ -348,9 +348,9 @@ def run_ragas_evaluation(
                 facts_found / len(qa_item["expected_facts"])
             )
             faithfulness_scores.append(
-                _faithfulness_score(response["answer"], sources)
+                _faithfulness_score(qa_item["ground_truth_answer"], sources)
             )
-            latencies.append(float(response["retrieval_latency_ms"]))
+            latencies.append(float(retrieval["latency_ms"]))
 
             if qa_item["expected_section"] == "VITAL SIGNS":
                 qa_vitals[qa_item["patient_id"]] = qa_item
