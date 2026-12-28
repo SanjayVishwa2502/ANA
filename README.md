@@ -51,6 +51,8 @@ flowchart LR
 Some audio, NLP, and retrieval components may download model files the first
 time they run. Visual extraction and local generative DART extraction can use
 Ollama; the project also includes local fallback behavior for DART extraction.
+The spaCy package does not include its English language model, so install the
+PHI-redaction model separately as shown below.
 
 ### Windows PowerShell
 
@@ -61,6 +63,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m spacy download en_core_web_sm
 python run_ana_ui.py
 ```
 
@@ -71,6 +74,7 @@ directly instead:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m spacy download en_core_web_sm
 .\.venv\Scripts\python.exe run_ana_ui.py
 ```
 
@@ -81,6 +85,7 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m spacy download en_core_web_sm
 python run_ana_ui.py
 ```
 
@@ -112,9 +117,11 @@ It listens on `http://127.0.0.1:8001`; interactive API documentation is at
 `http://127.0.0.1:8001/docs`. To direct MCP requests to this service, set
 `FHIR_BASE_URL` to `http://127.0.0.1:8001/fhir` before starting ANA.
 
-For local Ollama-based extraction, install and start Ollama separately, then
-configure the model with `ANA_OLLAMA_MODEL` (defaults to `qwen2.5:7b`). Without
-Ollama, DART extraction can use the project's local rule-based fallback.
+Historical patient-history answers and optional local extraction use Ollama.
+Install and start Ollama separately, then download the configured model
+(`ollama pull qwen2.5:7b` by default; override it with `ANA_OLLAMA_MODEL`).
+Without Ollama, DART extraction can use the project's local rule-based fallback,
+but historical queries with matching records require the local answer model.
 
 ## Configuration
 

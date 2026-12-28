@@ -281,6 +281,115 @@ class TestTier4ShiftAgent(unittest.TestCase):
         self.assertEqual(state.get("active_tools_called", []), [])
         self.assertEqual(state.get("audit_events", []), [])
 
+    def test_history_reply_contains_only_requested_latest_vital(self):
+        cases = (
+            ("What was the latest BP?", "Latest BP: 165/95 mmHg", ("HR", "SpO2")),
+            (
+                "What is the latest heart rate?",
+                "Latest Heart rate: 135",
+                ("BP", "SpO2"),
+            ),
+        )
+        for index, (question, expected, excluded) in enumerate(cases):
+            with self.subTest(question=question):
+                with patch.object(self.agent, "_ollama_plan", return_value=None):
+                    state = self.agent.invoke(
+                        question,
+                        thread_id=f"focused-history-{index}",
+                        patient_id="MRN48291",
+                        nurse_id=DEFAULT_NURSE_ID,
+                    )
+
+                self.assertIn(expected, state["response_text"])
+                for detail in excluded:
+                    self.assertNotIn(detail, state["response_text"])
+                self.assertNotIn("Encounter timestamps", state["response_text"])
+
+    def test_history_reply_answers_multiple_requested_vitals_without_extra_values(self):
+        result = {
+            "history": {
+                "observations": [
+                    {
+                        "code": {"text": "Blood pressure"},
+                        "valueString": "165/95",
+                        "effectiveDateTime": "2026-12-01T12:00:00Z",
+                    },
+                    {
+                        "code": {"text": "Heart rate"},
+                        "valueQuantity": {"value": 75, "unit": "bpm"},
+                        "effectiveDateTime": "2026-12-01T12:00:00Z",
+                    },
+                    {
+                        "code": {"text": "SpO2"},
+                        "valueQuantity": {"value": 89, "unit": "%"},
+                        "effectiveDateTime": "2026-12-01T12:00:00Z",
+                    },
+                ]
+            }
+        }
+
+        answer = self.agent._history_answer(
+            "What are the latest BP and heart rate?", result
+        )
+
+        self.assertIn("Latest BP: 165/95 mmHg", answer)
+        self.assertIn("Latest Heart rate: 75 bpm", answer)
+        self.assertNotIn("SpO2", answer)
+
+    def test_history_reply_says_no_information_for_unmatched_question(self):
+        with patch.object(self.agent, "_ollama_plan", return_value=None):
+            state = self.agent.invoke(
+                "Does this patient have allergies?",
+                thread_id="unmatched-history-question",
+                patient_id="MRN48291",
+                nurse_id=DEFAULT_NURSE_ID,
+            )
+
+        self.assertEqual(state["response_text"], "No information available.")
+
+    def test_history_reply_uses_ranked_evidence_when_structured_data_is_missing(self):
+        result = {
+            "history": {"observations": []},
+            "rag_results": [
+                {
+                    "section": "VITAL SIGNS",
+                    "timestamp_utc": "2026-12-01T12:00:00Z",
+                    "content": "BP 122/80 mmHg; HR 72 bpm.",
+                },
+                {
+                    "section": "ALLERGIES",
+                    "timestamp_utc": "2026-12-01T12:00:00Z",
+                    "content": "Allergies: penicillin.",
+                },
+            ],
+        }
+
+        bp_answer = self.agent._history_answer("What is the latest BP?", result)
+        allergy_answer = self.agent._history_answer(
+            "Does this patient have allergies?", result
+        )
+
+        self.assertIn("Latest BP: 122/80 mmHg", bp_answer)
+        self.assertNotIn("HR 72", bp_answer)
+        self.assertIn("penicillin", allergy_answer)
+
+    def test_history_reply_ignores_stop_words_when_matching_evidence(self):
+        answer = self.agent._history_answer(
+            "Does this patient have allergies?",
+            {
+                "history": {},
+                "rag_results": [
+                    {
+                        "section": "VITAL SIGNS",
+                        "timestamp_utc": "2026-12-01T12:00:00Z",
+                        "content": "No elevated blood pressure was recorded.",
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual(answer, "No information available.")
+
     def test_agent_shift_endpoint_and_panel_are_wired(self):
         from web_ui.app import app as web_app
 

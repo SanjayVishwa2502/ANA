@@ -578,7 +578,26 @@ def run_security_tamper_audit(
 
     ledger = CryptographicAuditLedger()
     vault = OffChainEncryptedVault(ledger.ledger_dir)
+    record = next(
+        (
+            item
+            for item in ledger.sqlite_ledger.list_ledger()
+            if item.get("tx_id") == tx_id.strip()
+        ),
+        None,
+    )
+    if record is None:
+        raise KeyError(f"Ledger transaction {tx_id.strip()!r} was not found.")
+    action_type = record.get("action_type")
+    if action_type not in {"DART_NOTE_APPROVED", "HITL_DART_SAVED"}:
+        raise ValueError(
+            f"Tamper testing requires an approved DART payload; transaction "
+            f"{tx_id.strip()!r} is a hash-only {action_type or 'unknown'} event."
+        )
+
     authentic_payload = vault.load_payload(tx_id.strip())
+    if not isinstance(authentic_payload, dict):
+        raise ValueError("Tamper testing requires an encrypted DART object payload.")
     authentic_verification = ledger.sqlite_ledger.verifyEvent(
         tx_id.strip(), authentic_payload
     )
@@ -593,24 +612,7 @@ def run_security_tamper_audit(
         tampered_payload = json.loads(json.dumps(simulated_tampered_payload))
     else:
         tampered_payload = json.loads(json.dumps(authentic_payload))
-        replacements = 0
-
-        def alter_dosage(value: Any) -> Any:
-            nonlocal replacements
-            if isinstance(value, dict):
-                return {key: alter_dosage(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [alter_dosage(item) for item in value]
-            if isinstance(value, str) and "0.4 mg" in value:
-                replacements += value.count("0.4 mg")
-                return value.replace("0.4 mg", "4.0 mg")
-            return value
-
-        tampered_payload = alter_dosage(tampered_payload)
-        if replacements == 0:
-            raise ValueError(
-                "The approved DART payload does not contain the 0.4 mg dosage."
-            )
+        tampered_payload["_tamper_test_marker"] = uuid.uuid4().hex
 
     tampered_verification = ledger.sqlite_ledger.verifyEvent(
         tx_id.strip(), tampered_payload

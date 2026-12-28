@@ -77,6 +77,7 @@ from main.patient_session_manager import (
     VerbalAnchorRequest,
     VisionQueueRequest,
 )
+from tier3_rag.temporal_rag_engine import LocalAnswerModelUnavailableError
 
 app = Flask(
     __name__,
@@ -310,6 +311,18 @@ def query_patient_history_route():
         )
     except ValueError as error:
         return jsonify({"success": False, "error": str(error)}), 400
+    except LocalAnswerModelUnavailableError as error:
+        app.logger.warning(
+            "Historical RAG answer generation is unavailable: %s",
+            error,
+        )
+        return jsonify(
+            {
+                "success": False,
+                "code": "LOCAL_LLM_UNAVAILABLE",
+                "error": str(error),
+            }
+        ), 503
     except Exception:
         app.logger.exception("Historical patient query failed.")
         return jsonify(
@@ -730,7 +743,7 @@ def audit_ledger():
     """Return zero-PHI cryptographic metadata from the persistent audit chain."""
     try:
         _audit_ledger.drain_mcp_audit_queue(_fhir_store.audit_path)
-        records = _audit_ledger.list_ledger()
+        records = _audit_ledger.sqlite_ledger.list_ledger()
     except Exception:
         app.logger.exception("Unable to read the Tier 5 audit ledger.")
         return jsonify({"success": False, "error": "Unable to read the audit ledger."}), 500

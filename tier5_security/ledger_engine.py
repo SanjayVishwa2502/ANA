@@ -188,9 +188,83 @@ class CryptographicAuditLedger:
             previous = block["block_hash"]
         return True
 
+    def _replicas_match(self, records: list[Dict[str, Any]]) -> bool:
+        sqlite_records = self.sqlite_ledger.list_ledger()
+        sqlite_positions = {
+            record["tx_id"]: (position, record)
+            for position, record in enumerate(sqlite_records)
+        }
+        previous_position = -1
+        shared_fields = (
+            "tx_id",
+            "actor_id",
+            "patient_id",
+            "action_type",
+            "payload_sha256",
+        )
+        block_fields = {
+            "tx_id",
+            "actor_id",
+            "patient_id",
+            "encounter_id",
+            "action_type",
+            "timestamp_utc",
+            "payload_sha256",
+            "prev_block_hash",
+            "block_index",
+            "block_hash",
+        }
+        for record in records:
+            match = sqlite_positions.get(record.get("tx_id"))
+            if match is None:
+                return False
+            position, sqlite_record = match
+            if position <= previous_position:
+                return False
+            previous_position = position
+            if any(
+                record.get(field) != sqlite_record.get(field)
+                for field in shared_fields
+            ):
+                return False
+            if (record.get("encounter_id") or "") != (
+                sqlite_record.get("encounter_id") or ""
+            ):
+                return False
+            if (
+                sqlite_record.get("hash_version", 1) >= 2
+                and record.get("timestamp_utc") != sqlite_record.get("timestamp_utc")
+            ):
+                return False
+            if sqlite_record.get("hash_version", 1) >= 3:
+                try:
+                    sqlite_metadata = json.loads(
+                        sqlite_record.get("extra_metadata_json", "{}")
+                    )
+                except (TypeError, json.JSONDecodeError):
+                    return False
+                jsonl_metadata = {
+                    key: value
+                    for key, value in record.items()
+                    if key not in block_fields
+                }
+                if not isinstance(sqlite_metadata, dict) or (
+                    jsonl_metadata != sqlite_metadata
+                ):
+                    return False
+        return True
+
     def verify_chain(self) -> bool:
         with self._lock:
-            return self._chain_intact() and self.sqlite_ledger.verify_chain()
+            try:
+                records = self._records()
+            except LedgerIntegrityError:
+                return False
+            return (
+                self._chain_intact(records)
+                and self.sqlite_ledger.verify_chain()
+                and self._replicas_match(records)
+            )
 
     def _atomic_write_json(self, path: Path, value: Any) -> None:
         temp_path: Optional[str] = None
@@ -407,6 +481,10 @@ class CryptographicAuditLedger:
                 if set(extra_metadata) - permitted_metadata:
                     raise ValueError("Unsupported ledger metadata field.")
                 block.update(extra_metadata)
+            if not self._replicas_match(records):
+                raise LedgerIntegrityError(
+                    "JSONL and SQLite ledger records do not match."
+                )
             backend = self._fabric_dispatch(action_type, block)
             self.sqlite_ledger.logEvent(
                 actor_id=actor_id,
@@ -415,6 +493,8 @@ class CryptographicAuditLedger:
                 offchain_payload=payload,
                 encounter_id=normalized_encounter or None,
                 tx_id=tx_id,
+                timestamp_utc=block["timestamp_utc"],
+                extra_metadata=extra_metadata,
             )
             if backend == "local_sha256":
                 backend = "sqlite_append_only_ledger"
@@ -684,15 +764,38 @@ class CryptographicAuditLedger:
                 records = []
                 chain_intact = False
             else:
-                chain_intact = self._chain_intact(records)
+                chain_intact = (
+                    self._chain_intact(records)
+                    and self.sqlite_ledger.verify_chain()
+                    and self._replicas_match(records)
+                )
             block = next(
                 (record for record in records if record.get("tx_id") == tx_id), None
             )
-            anchored_hash = block.get("payload_sha256") if block else None
-            recomputed_hash = self.compute_canonical_sha256(current_offchain_payload)
-            sqlite_result = self.sqlite_ledger.verifyEvent(
-                tx_id, current_offchain_payload
+            sqlite_block = next(
+                (
+                    record
+                    for record in self.sqlite_ledger.list_ledger()
+                    if record.get("tx_id") == tx_id
+                ),
+                None,
             )
+            if block is None and sqlite_block is None:
+                raise KeyError(f"Ledger transaction {tx_id!r} was not found.")
+            integrity_block = block or sqlite_block
+            anchored_hash = (
+                block.get("payload_sha256")
+                if block
+                else sqlite_block.get("payload_sha256") if sqlite_block else None
+            )
+            recomputed_hash = self.compute_canonical_sha256(current_offchain_payload)
+            if sqlite_block is None:
+                chain_intact = False
+                sqlite_result = {"verified": False, "chain_intact": False}
+            else:
+                sqlite_result = self.sqlite_ledger.verifyEvent(
+                    tx_id, current_offchain_payload
+                )
             chain_intact = chain_intact and sqlite_result["chain_intact"]
             verified = bool(
                 chain_intact
@@ -701,11 +804,11 @@ class CryptographicAuditLedger:
                 and sqlite_result["verified"]
             )
             alert = not verified
-            if alert and chain_intact and block is not None:
+            if alert and chain_intact and integrity_block is not None:
                 self._append_event(
                     actor_id="tier5_verifier",
-                    patient_id=str(block.get("patient_id") or "unknown"),
-                    encounter_id=str(block.get("encounter_id") or "") or None,
+                    patient_id=str(integrity_block.get("patient_id") or "unknown"),
+                    encounter_id=str(integrity_block.get("encounter_id") or "") or None,
                     action_type="TAMPER_ALERT",
                     payload={
                         "tx_id": tx_id,
@@ -716,7 +819,7 @@ class CryptographicAuditLedger:
             elif alert and not chain_intact:
                 self._append_tamper_alert(
                     tx_id,
-                    block,
+                    integrity_block,
                     anchored_hash,
                     recomputed_hash,
                 )

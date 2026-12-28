@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from web_ui.app import app
+from tier3_rag.temporal_rag_engine import LocalAnswerModelUnavailableError
 
 
 class TestWebUI(unittest.TestCase):
@@ -130,6 +131,27 @@ class TestWebUI(unittest.TestCase):
             json={"patient_id": "MRN48291", "query": "latest vitals", "top_k": True},
         )
         self.assertEqual(invalid_top_k.status_code, 400)
+
+    @patch("web_ui.app.query_patient_history")
+    def test_historical_query_returns_actionable_service_unavailable(self, query):
+        query.side_effect = LocalAnswerModelUnavailableError(
+            "Start Ollama at localhost:11434."
+        )
+
+        response = self.client.post(
+            "/api/query_patient_history",
+            json={"patient_id": "MRN48291", "query": "latest vitals"},
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.get_json(),
+            {
+                "success": False,
+                "code": "LOCAL_LLM_UNAVAILABLE",
+                "error": "Start Ollama at localhost:11434.",
+            },
+        )
 
     def test_reconnect_endpoint_flushes_encrypted_edge_queue(self):
         self.edge_buffer.flush_queue.return_value = {

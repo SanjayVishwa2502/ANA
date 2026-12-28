@@ -865,6 +865,10 @@ body {
   color: var(--text-primary);
 }
 
+#ragAnswerText {
+  white-space: pre-wrap;
+}
+
 .rag-sources {
   display: flex;
   flex-direction: column;
@@ -917,6 +921,11 @@ body {
   border: 1px solid var(--border-subtle);
   background: #f8fafc;
   font-size: 11.5px;
+}
+
+.ledger-row.is-selected {
+  border-color: var(--blue-pill-text);
+  box-shadow: 0 0 0 1px var(--blue-pill-text);
 }
 
 .hash-snippet {
